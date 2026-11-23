@@ -4,6 +4,7 @@ each need their own extra (`--extra lotus` / `--extra abacus`)"""
 
 import base64
 import csv
+import dataclasses
 import io
 import json
 import re
@@ -170,6 +171,9 @@ def test_runner_runs_each_method_in_its_environment(sample_dir, tmp_path):
         (method_dir / "artifacts" / "pairs.csv").write_text(
             "method,image_id,record_id,correct\nlotus,a,1,True\n"
         )
+        (method_dir / "artifacts" / "calls.csv").write_text(
+            "method,image_id,record_id,status\nlotus,a,1,ok\n"
+        )
         return mock.Mock(returncode=0)
 
     with mock.patch.object(runner, "load_linkage_tables", tables_at), \
@@ -194,6 +198,135 @@ def test_runner_runs_each_method_in_its_environment(sample_dir, tmp_path):
     }
     pairs = (run_dir / "artifacts" / "pairs.csv").read_text().splitlines()
     assert pairs == ["method,image_id,record_id,correct", "lotus,a,1,True"]
+    calls = (run_dir / "artifacts" / "calls.csv").read_text().splitlines()
+    assert calls == ["method,image_id,record_id,status", "lotus,a,1,ok"]
+
+TIMED_OUT_PAIR = ("media/img_1.png", "rec_1")  # a gold pair
+TRUNCATED_PAIR = ("media/img_2.png", "rec_3")  # not a gold pair
+
+def pair_of(messages: list[dict]) -> tuple[str, str]:
+    """(image_id, record_id) a stub prompt asks about, in the fixture's ids"""
+    image_numbers, text = [], ""
+    for message in messages:
+        content = message["content"]
+        for part in content if isinstance(content, list) else [content]:
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                url = part["image_url"]
+                image_numbers.append(
+                    image_number(url["url"] if isinstance(url, dict) else url)
+                )
+            elif isinstance(part, dict):
+                text += part.get("text") or ""
+            else:
+                text += part
+    (record_number,) = set(re.findall(r"object number (\d+)", text))
+    return f"media/img_{image_numbers[0]}.png", f"rec_{record_number}"
+
+def failing_completion(**kwargs):
+    """litellm.completion stub: answers every pair correctly, except one call
+    that times out and one that stops at the token cap"""
+    import litellm
+
+    pair = pair_of(kwargs["messages"])
+    if pair == TIMED_OUT_PAIR:
+        raise litellm.exceptions.Timeout(
+            "Request timed out.", model="stub", llm_provider="hosted_vllm"
+        )
+    content, finish_reason = (
+        f"ANSWER: {str(is_match(kwargs['messages'])).upper()}\n---", "stop"
+    )
+    if pair == TRUNCATED_PAIR:
+        content, finish_reason = None, "length"
+    return litellm.ModelResponse(
+        choices=[{
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": finish_reason,
+        }],
+        usage=dict(USAGE),
+    )
+
+def make_linker(method: str):
+    if method == "lotus":
+        from bench_extract.linkers.lotus import LotusLinker
+
+        return LotusLinker(
+            [link_model()], None, JOIN_CONDITION,
+            cascade_args=None, lm_kwargs={},
+        )
+    from bench_extract.linkers.abacus import AbacusLinker
+
+    return AbacusLinker(
+        [link_model()], None, JOIN_CONDITION,
+        optimize=False, policy={"name": "MaxQuality"}, pz_config={"seed": 0},
+    )
+
+SAMPLING = {
+    "temperature": 1.0, "top_p": 0.95, "presence_penalty": 1.5, "seed": 0,
+    "top_k": 20, "min_p": 0.0, "repetition_penalty": 1.0,
+}
+
+@pytest.mark.parametrize("method", ["lotus", "abacus"])
+def test_config_sampling_replaces_each_systems_own(method, tables):
+    """Both systems hard-code temperature 0; the config's sampling wins on
+    every call, standard parameters top-level and vLLM ones in extra_body"""
+    pytest.importorskip({"lotus": "lotus", "abacus": "palimpzest"}[method])
+    sent = []
+
+    def recording_completion(**kwargs):
+        sent.append(kwargs)
+        return failing_completion(**kwargs)
+
+    model = dataclasses.replace(
+        link_model(), extra_body={"chat_template_kwargs": {"x": True}}
+    )
+    linker = make_linker(method)
+    linker.models = [model]
+    empty = runner.LinkageTables(
+        images=tables.images[:0], records=tables.records[:0], gold_pairs=set()
+    )
+    with mock.patch("litellm.completion", recording_completion):
+        runner.fit_link_and_score(method, linker, empty, tables, SAMPLING)
+    assert len(sent) == N_RECORDS ** 2
+    for kwargs in sent:
+        assert kwargs["temperature"] == 1.0
+        assert kwargs["top_p"] == 0.95
+        assert kwargs["presence_penalty"] == 1.5
+        assert kwargs["seed"] == 0
+        assert kwargs["extra_body"] == {
+            "chat_template_kwargs": {"x": True},
+            "top_k": 20, "min_p": 0.0, "repetition_penalty": 1.0,
+        }
+
+@pytest.mark.parametrize("method", ["lotus", "abacus"])
+def test_a_failed_or_truncated_call_leaves_its_pair_unanswered(
+    method, tables
+):
+    """Neither system decides a pair whose call failed: LOTUS does not abort
+    its join, and the pair is left out of the output and listed instead"""
+    pytest.importorskip({"lotus": "lotus", "abacus": "palimpzest"}[method])
+    empty = runner.LinkageTables(
+        images=tables.images[:0], records=tables.records[:0], gold_pairs=set()
+    )
+    with mock.patch("litellm.completion", failing_completion):
+        metrics, pair_rows, call_rows = runner.fit_link_and_score(
+            method, make_linker(method), empty, tables, {"temperature": 0.0}
+        )
+    predicted = {(row["image_id"], row["record_id"]) for row in pair_rows}
+    assert predicted == tables.gold_pairs - {TIMED_OUT_PAIR}
+    assert metrics[f"{method}_pair_recall"] == 0.75
+    assert metrics[f"{method}_pair_precision"] == 1.0
+    assert metrics[f"{method}_n_calls"] == N_RECORDS ** 2
+    assert metrics[f"{method}_n_timeouts"] == 1
+    assert metrics[f"{method}_n_truncated"] == 1
+    assert metrics[f"{method}_n_unanswered_pairs"] == 2
+    assert metrics[f"{method}_n_unidentified_calls"] == 0
+    statuses = {
+        (row["image_id"], row["record_id"]): row["status"] for row in call_rows
+    }
+    assert len(statuses) == N_RECORDS ** 2  # every pair, each identified
+    assert statuses[TIMED_OUT_PAIR] == "timeout"
+    assert statuses[TRUNCATED_PAIR] == "truncated"
+    assert set(statuses.values()) == {"ok", "timeout", "truncated"}
 
 class StubServer:
     """Stands in for LocalVLLMServer; records starts and stops in `events`"""

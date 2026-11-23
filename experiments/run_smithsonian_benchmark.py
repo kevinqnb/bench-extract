@@ -52,6 +52,7 @@ DATA_ROOT = REPO_ROOT / "data" / "smithsonian"
 DEFAULT_OUTPUT_ROOT = REPO_ROOT / "experiments" / "results" / "benchmark"
 GOLD_PAIRS_NAME = "gold_pairs.csv"
 PAIR_COLUMNS = ["method", "image_id", "record_id", "correct"]
+CALLS_NAME = "calls.csv"
 # Versions recorded in run.json
 RELEVANT_PACKAGES = [
     "pandas", "litellm", "sentence-transformers", "lotus-ai", "palimpzest",
@@ -202,6 +203,14 @@ def printing_to_log(run_dir: Path) -> Iterator[None]:
             contextlib.redirect_stdout(Tee(sys.stdout, log_file)):
         yield
 
+def write_call_rows(path: Path, rows: list[dict]) -> None:
+    """calls.csv: one row per LLM call a method made during its join"""
+    columns = list(rows[0]) if rows else ["method"]
+    with open(path, "w", newline="") as calls_file:
+        writer = csv.DictWriter(calls_file, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(rows)
+
 def write_run_outputs(
     run_dir: Path,
     metrics: dict[str, float],
@@ -258,24 +267,41 @@ def fit_link_and_score(
     linker: Linker,
     train: LinkageTables,
     test: LinkageTables,
-) -> tuple[dict[str, float], list[dict]]:
-    """Returns the method's metrics.json entries and its pairs.csv rows"""
+    sampling: dict,
+) -> tuple[dict[str, float], list[dict], list[dict]]:
+    """Returns the method's metrics.json entries and its pairs.csv and
+    calls.csv rows. `sampling` is applied to every LLM call of the join"""
+    # litellm is only in a method's own environment, not the parent's
+    from bench_extract.linkers import call_log
+
     print(f"fitting {method!r}...")
     linker.fit(train.images, train.records, train.gold_pairs)
     print(f"joining with {method!r}...")
-    started = time.perf_counter()
-    result = linker.link(test.images, test.records)
-    elapsed_seconds = time.perf_counter() - started
+    with call_log.tracking(test.records, sampling) as calls:
+        started = time.perf_counter()
+        result = linker.link(test.images, test.records)
+        elapsed_seconds = time.perf_counter() - started
+    calls.resolve_images(test.images)  # off the clock
     if result.plan:
         print(result.plan)
-    predicted = set(result.pairs)
+    # A pair whose call failed or hit the token cap has no answer: whatever
+    # the system did with it, it is not a prediction (see call_log)
+    unanswered = calls.unanswered_pairs()
+    predicted = set(result.pairs) - unanswered
     scores = {
         **score_pairs(predicted, test.gold_pairs),
         "elapsed_seconds": elapsed_seconds,
         "prompt_tokens": result.prompt_tokens,
         "completion_tokens": result.completion_tokens,
+        **calls.metrics(),
     }
     print(f"{method}: {scores}")
+    for call in calls.calls:
+        if call.status != call_log.STATUS_OK:
+            print(
+                f"{method}: no answer for ({call.image_id}, {call.record_id}):"
+                f" {call.status} after {call.seconds:.0f}s {call.error}"
+            )
     metrics = {f"{method}_{name}": value for name, value in scores.items()}
     for name, value in linker.fit_metrics.items():
         metrics[f"{method}_fit_{name}"] = value
@@ -288,7 +314,7 @@ def fit_link_and_score(
         }
         for image_id, record_id in sorted(predicted)
     ]
-    return metrics, pair_rows
+    return metrics, pair_rows, calls.rows()
 
 def run_method(
     method: str,
@@ -315,8 +341,14 @@ def run_method(
             params["join_condition"],
             **params["method_kwargs"][method],
         )
-        metrics, pair_rows = fit_link_and_score(method, linker, train, test)
+        metrics, pair_rows, call_rows = fit_link_and_score(
+            method, linker, train, test, params["sampling"]
+        )
     write_run_outputs(run_dir, metrics, pair_rows, manifest, "success")
+    write_call_rows(
+        run_dir / "artifacts" / CALLS_NAME,
+        [{"method": method, **row} for row in call_rows],
+    )
     print(f"[{config.id}] {method} done -> {run_dir}")
     return run_dir
 
@@ -412,6 +444,7 @@ def run_methods_in_environments(
     shutil.copy2(config_path, run_dir / "config.snapshot.yaml")
     metrics: dict[str, float] = {}
     pair_rows: list[dict] = []
+    call_rows: list[dict] = []
     package_versions: dict[str, dict] = {}
     failed_methods: list[str] = []
     server_startup_seconds: dict[str, dict[str, float]] = {}
@@ -450,6 +483,9 @@ def run_methods_in_environments(
             pairs_path = method_dir / "artifacts" / "pairs.csv"
             with open(pairs_path, newline="") as pairs_file:
                 pair_rows.extend(csv.DictReader(pairs_file))
+            calls_path = method_dir / "artifacts" / CALLS_NAME
+            with open(calls_path, newline="") as calls_file:
+                call_rows.extend(csv.DictReader(calls_file))
             child_manifest = json.loads((method_dir / "run.json").read_text())
             package_versions[method] = child_manifest["package_versions"]
     manifest.extra["package_versions_by_method"] = package_versions
@@ -457,6 +493,7 @@ def run_methods_in_environments(
     manifest.extra["failed_methods"] = failed_methods
     status = "failed" if failed_methods else "success"
     write_run_outputs(run_dir, metrics, pair_rows, manifest, status)
+    write_call_rows(run_dir / "artifacts" / CALLS_NAME, call_rows)
     print(f"[{manifest.id}] done -> {run_dir}")
     if failed_methods:
         raise SystemExit(f"Method(s) {failed_methods} failed; see {run_dir}")
