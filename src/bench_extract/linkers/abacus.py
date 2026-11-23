@@ -11,24 +11,13 @@ from palimpzest.core.models import PlanStats
 from palimpzest.query.processor.config import QueryProcessorConfig
 
 from bench_extract.linkers.base import (
-    IMAGE_COLUMN,
     IMAGE_ID_COLUMN,
-    IMAGE_PLACEHOLDER,
-    RECORD_COLUMN,
     RECORD_ID_COLUMN,
-    RECORD_PLACEHOLDER,
     Linker,
     LinkModel,
     LinkResult,
 )
 from bench_extract.linkers.utils import pz_join_support
-
-def to_pz_condition(join_condition: str) -> str:
-    """pz takes the condition as a plain sentence: each placeholder is
-    replaced by words, "{image}" by "the image\""""
-    return join_condition.replace(
-        IMAGE_PLACEHOLDER, f"the {IMAGE_COLUMN}"
-    ).replace(RECORD_PLACEHOLDER, f"the {RECORD_COLUMN}")
 
 def to_pairs(joined_rows: list) -> list[tuple[str, str]]:
     """(image_id, record_id) of every row pz joined"""
@@ -67,7 +56,10 @@ class AbacusLinker(Linker):
         self.optimize = optimize
         self.policy = dict(policy)
         self.pz_config = dict(pz_config)
-        self.pz_condition = to_pz_condition(join_condition)
+        # pz gets the condition exactly as LOTUS does, placeholders and all:
+        # its prompt lists the fields by the same names ("image", "record"),
+        # and inserts the condition as a value, so braces reach the model as-is
+        self.pz_condition = join_condition
         self.optimized_join: pz_join_support.OptimizedJoin | None = None
 
     def build_config(self) -> QueryProcessorConfig:

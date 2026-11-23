@@ -412,6 +412,41 @@ def test_abacus_linker_static_join_checks_every_pair(tables):
     assert result.prompt_tokens == N_RECORDS ** 2 * USAGE["prompt_tokens"]
     assert "NestedLoopsJoin" in result.plan
 
+def message_text(messages) -> str:
+    """Every text part of a chat request, joined"""
+    texts = []
+    for message in messages:
+        content = message["content"]
+        parts = content if isinstance(content, list) else [content]
+        texts += [
+            part if isinstance(part, str) else part.get("text", "")
+            for part in parts
+        ]
+    return "\n".join(texts)
+
+def test_abacus_linker_sends_the_join_condition_verbatim(tables):
+    """pz gets the config's condition as LOTUS does, placeholders and all"""
+    pytest.importorskip("palimpzest")
+    from bench_extract.linkers.abacus import AbacusLinker
+
+    prompts = []
+    completion = stub_completion([])
+
+    def recording_completion(model, messages, **kwargs):
+        prompts.append(message_text(messages))
+        return completion(model, messages, **kwargs)
+
+    linker = AbacusLinker(
+        [link_model()], None, JOIN_CONDITION,
+        optimize=False, policy={"name": "MaxQuality"}, pz_config={"seed": 0},
+    )
+    with mock.patch("litellm.completion", recording_completion):
+        linker.link(tables.images, tables.records)
+    assert prompts
+    assert all(
+        f"JOIN CONDITION: {JOIN_CONDITION}" in prompt for prompt in prompts
+    )
+
 def test_abacus_linker_fits_then_joins(tables):
     pytest.importorskip("palimpzest")
     from palimpzest.query.operators import join as pz_join
