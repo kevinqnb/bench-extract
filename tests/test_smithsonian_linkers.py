@@ -195,6 +195,83 @@ def test_runner_runs_each_method_in_its_environment(sample_dir, tmp_path):
     pairs = (run_dir / "artifacts" / "pairs.csv").read_text().splitlines()
     assert pairs == ["method,image_id,record_id,correct", "lotus,a,1,True"]
 
+class StubServer:
+    """Stands in for LocalVLLMServer; records starts and stops in `events`"""
+    events: list = []
+
+    def __init__(self, **kwargs):
+        self.served_model_name = kwargs["served_model_name"]
+        self.base_url = f"http://stub:{kwargs['port']}/v1"
+        self.startup_seconds = 1.0
+
+    def __enter__(self):
+        StubServer.events.append(("start", self.served_model_name))
+        return self
+
+    def __exit__(self, *exc):
+        StubServer.events.append(("stop", self.served_model_name))
+
+def test_runner_restarts_model_servers_for_every_method(
+    sample_dir, tmp_path, monkeypatch
+):
+    model_key = "qwen3.5-4b-vision"
+    assert MODEL_REGISTRY[model_key].serving == "external"
+    config_path = tmp_path / "2026-01-01-stub-01.yaml"
+    config_path.write_text(
+        "id: 2026-01-01-stub-01\nproject: bench-extract\n"
+        "description: stub\nseed: 0\nparams:\n"
+        f"  sample_dir: {sample_dir}\n  train_fraction: 0.0\n"
+        f"  model_keys: [{model_key}]\n  embedding_model: null\n"
+        f"  join_condition: \"{JOIN_CONDITION}\"\n"
+        "  methods: [lotus, abacus]\n"
+    )
+    endpoints = {}
+    StubServer.events = []
+    monkeypatch.setattr(runner, "LocalVLLMServer", StubServer)
+    monkeypatch.setattr(runner, "read_endpoints", lambda: dict(endpoints))
+    monkeypatch.setattr(
+        runner, "write_endpoint",
+        lambda key, url: endpoints.__setitem__(key, {"base_url": url}),
+    )
+    monkeypatch.setattr(
+        runner, "clear_endpoint", lambda key: endpoints.pop(key)
+    )
+    real_run = subprocess.run
+
+    def child(command, **kwargs):
+        if "--method" not in command:
+            return real_run(command, **kwargs)
+        method = command[command.index("--method") + 1]
+        # the child finds the fresh server through the endpoint registry
+        assert model_key in endpoints
+        StubServer.events.append(("run", method))
+        return mock.Mock(returncode=1)
+
+    with mock.patch.object(runner, "load_linkage_tables", tables_at), \
+            mock.patch.object(runner.subprocess, "run", child), \
+            pytest.raises(SystemExit, match="failed"):
+        runner.run_smithsonian_benchmark(
+            config_path, output_root_override=tmp_path / "results"
+        )
+    served = MODEL_REGISTRY[model_key].served_model_name
+    assert StubServer.events == [
+        ("start", served), ("run", "lotus"), ("stop", served),
+        ("start", served), ("run", "abacus"), ("stop", served),
+    ]
+    assert endpoints == {}  # unregistered after every method
+
+def test_fresh_model_servers_refuses_an_already_running_server(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        runner, "read_endpoints",
+        lambda: {"qwen3.5-4b-vision": {"base_url": "http://host:1/v1"}},
+    )
+    monkeypatch.setattr(runner, "_is_reachable", lambda base_url: True)
+    with pytest.raises(SystemExit, match="already running"):
+        with runner.fresh_model_servers(["qwen3.5-4b-vision"], tmp_path):
+            pass
+
 def test_score_pairs():
     gold = {("a", "1"), ("b", "2")}
     scores = runner.score_pairs({("a", "1"), ("b", "1"), ("c", "2")}, gold)

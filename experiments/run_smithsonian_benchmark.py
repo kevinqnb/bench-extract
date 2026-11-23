@@ -37,7 +37,15 @@ from experiments.config import (
     load_experiment_config,
 )
 from experiments.runtime import RunManifest, Tee, git_sha, installed_versions
-from experiments.serving import endpoint_for
+from experiments.serving import (
+    LocalVLLMServer,
+    _is_reachable,
+    clear_endpoint,
+    endpoint_for,
+    read_endpoints,
+    resolve_vllm_command,
+    write_endpoint,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DATA_ROOT = REPO_ROOT / "data" / "smithsonian"
@@ -339,33 +347,96 @@ def child_environment(method: str) -> dict[str, str]:
     environment[UV_ENVIRONMENT_VARIABLE] = LINKER_REGISTRY[method].venv_dir
     return environment
 
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("", 0))
+        return probe.getsockname()[1]
+
+@contextlib.contextmanager
+def fresh_model_servers(
+    model_keys: list[str], method_dir: Path
+) -> Iterator[dict[str, float]]:
+    """Starts a new vLLM server for each `external` model in model_keys and
+    registers it where the method's child finds it; shuts every one down on
+    exit. So no method inherits a server another method, or anything
+    earlier, already used: no prefix cache, no warmed-up state. Yields
+    {model_key: server startup seconds}. A `local_vllm` model needs nothing
+    here: the child starts its own server already"""
+    for model_key in model_keys:
+        cached = read_endpoints().get(model_key)
+        if cached and _is_reachable(cached["base_url"]):
+            raise SystemExit(
+                f"A server for {model_key} is already running at "
+                f"{cached['base_url']}. Stop it: this runner starts a fresh "
+                "one for each method"
+            )
+    method_dir.mkdir(parents=True, exist_ok=True)
+    startup_seconds: dict[str, float] = {}
+    with contextlib.ExitStack() as servers:
+        for model_key in model_keys:
+            model_config = MODEL_REGISTRY[model_key]
+            if model_config.serving != "external":
+                continue
+            server = LocalVLLMServer(
+                model=model_config.model,
+                served_model_name=model_config.served_model_name,
+                port=free_port(),
+                extra_args=model_config.vllm_args,
+                vllm_command=resolve_vllm_command(),
+                log_path=method_dir / f"vllm-{model_key}.log",
+            )
+            # exits run last-in first-out: unregister, then stop the server
+            servers.enter_context(server)
+            write_endpoint(model_key, server.base_url)
+            servers.callback(clear_endpoint, model_key)
+            startup_seconds[model_key] = server.startup_seconds
+            print(
+                f"started {model_key} at {server.base_url} in "
+                f"{server.startup_seconds:.0f}s"
+            )
+        yield startup_seconds
+
 def run_methods_in_environments(
     methods: list[str],
     config_path: Path,
     run_dir: Path,
     manifest: RunManifest,
+    model_keys: list[str],
     base_url_override: str | None,
 ) -> Path:
     """Runs each method as a child process, one after the other, and merges
     what they wrote. A failed method does not stop the rest; the run then
-    exits non-zero"""
+    exits non-zero. Each method gets newly started model servers (see
+    fresh_model_servers), unless base_url_override names one to use as is"""
     run_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(config_path, run_dir / "config.snapshot.yaml")
     metrics: dict[str, float] = {}
     pair_rows: list[dict] = []
     package_versions: dict[str, dict] = {}
     failed_methods: list[str] = []
+    server_startup_seconds: dict[str, dict[str, float]] = {}
     with printing_to_log(run_dir):
+        if base_url_override is not None:
+            print(
+                f"[{manifest.id}] using {base_url_override} for every model "
+                "as is: its server is not restarted between methods"
+            )
         for method in methods:
+            method_dir = run_dir / method
             command = child_command(
                 config_path, method, run_dir.parent, base_url_override
             )
             print(f"[{manifest.id}] starting {method!r}: {' '.join(command)}")
             sys.stdout.flush()
-            child = subprocess.run(
-                command, cwd=REPO_ROOT, env=child_environment(method)
-            )
-            method_dir = run_dir / method
+            with contextlib.ExitStack() as servers:
+                if base_url_override is None:
+                    server_startup_seconds[method] = servers.enter_context(
+                        fresh_model_servers(model_keys, method_dir)
+                    )
+                sys.stdout.flush()
+                child = subprocess.run(
+                    command, cwd=REPO_ROOT, env=child_environment(method)
+                )
             if child.returncode != 0:
                 failed_methods.append(method)
                 print(
@@ -382,6 +453,7 @@ def run_methods_in_environments(
             child_manifest = json.loads((method_dir / "run.json").read_text())
             package_versions[method] = child_manifest["package_versions"]
     manifest.extra["package_versions_by_method"] = package_versions
+    manifest.extra["server_startup_seconds_by_method"] = server_startup_seconds
     manifest.extra["failed_methods"] = failed_methods
     status = "failed" if failed_methods else "success"
     write_run_outputs(run_dir, metrics, pair_rows, manifest, status)
@@ -429,7 +501,7 @@ def run_smithsonian_benchmark(
     if method is None:
         return run_methods_in_environments(
             params["methods"], config_path, run_dir, manifest,
-            base_url_override,
+            params["model_keys"], base_url_override,
         )
     return run_method(
         method, config, config_path, run_dir / method, manifest,
