@@ -60,10 +60,16 @@ CALL_COLUMNS = [
     "image_id", "record_id", "status", "answer", "in_flight",
     "started_seconds", "seconds",
     "finish_reason", "prompt_tokens", "completion_tokens", "error",
+    "reply_tail",
 ]
-# "Answer: True" (LOTUS) / "ANSWER: TRUE" (palimpzest); the last one counts
+# "Answer: True" (LOTUS) / "ANSWER: TRUE\n---" (palimpzest); the last one
+# counts. Without a label, a reply that is only TRUE/FALSE, possibly followed
+# by palimpzest's "---" end marker ("TRUE\n---", its thinking-off reply)
 ANSWER_PATTERN = re.compile(r"answer\s*:\s*\**\s*(true|false)\b", re.IGNORECASE)
 BARE_ANSWERS = {"true", "false"}
+END_MARKER_CHARS = " \t\r\n-*."
+# Kept per call so answers can be re-read later without rerunning anything
+REPLY_TAIL_CHARS = 200
 
 @dataclasses.dataclass
 class Call:
@@ -77,6 +83,7 @@ class Call:
     completion_tokens: int = 0
     error: str = ""
     answer: str = ""  # "true" / "false" as read from the reply, else ""
+    reply_tail: str = ""  # the reply's last REPLY_TAIL_CHARS characters
     in_flight: int = 0  # calls running when this one was sent, itself included
     image_id: str | None = None
 
@@ -117,7 +124,7 @@ def read_answer(content: str | None) -> str:
     matches = ANSWER_PATTERN.findall(content)
     if matches:
         return matches[-1].lower()
-    bare = content.strip().lower()
+    bare = content.strip(END_MARKER_CHARS).lower()
     return bare if bare in BARE_ANSWERS else ""
 
 def apply_sampling(kwargs: dict, sampling: dict[str, Any]) -> dict:
@@ -247,6 +254,7 @@ class CallLog:
                         choice.message.content = ""
                 else:
                     call.answer = read_answer(choice.message.content)
+                call.reply_tail = (choice.message.content or "")[-REPLY_TAIL_CHARS:]
             self.append(call)
             return response
 

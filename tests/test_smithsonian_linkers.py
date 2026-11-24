@@ -293,6 +293,27 @@ def test_each_call_is_written_to_the_live_log_as_it_finishes(
     assert answers[TIMED_OUT_PAIR] == "" and answers[TRUNCATED_PAIR] == ""
     for pair in tables.gold_pairs - {TIMED_OUT_PAIR}:
         assert answers[pair] == "true"
+    tails = {
+        (row["image_id"], row["record_id"]): row["reply_tail"] for row in live_rows
+    }
+    some_gold_pair = next(iter(tables.gold_pairs - {TIMED_OUT_PAIR}))
+    assert "TRUE" in tails[some_gold_pair]  # the reply itself is kept
+
+@pytest.mark.parametrize("reply, answer", [
+    ("Answer: True", "true"),                       # LOTUS
+    ("\n\nAnswer: False", "false"),
+    ("TRUE\n---", "true"),                          # palimpzest, thinking off
+    ("\n\nFALSE\n---", "false"),
+    ("REASONING: it is not true that ...\n\nANSWER: FALSE\n---", "false"),
+    ("The image shows a towel.", ""),
+    ("", ""),
+    (None, ""),
+])
+def test_read_answer_handles_each_systems_reply_format(reply, answer):
+    pytest.importorskip("litellm")
+    from bench_extract.linkers.call_log import read_answer
+
+    assert read_answer(reply) == answer
 
 TIMEOUT_SECONDS = 7200
 CONCURRENCY = 3
