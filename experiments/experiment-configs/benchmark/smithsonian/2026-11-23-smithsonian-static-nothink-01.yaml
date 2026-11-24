@@ -1,0 +1,40 @@
+id: 2026-11-23-smithsonian-static-nothink-01
+project: bench-extract
+description: >-
+  Smithsonian image <-> record linkage on the full sample. Same join condition text in both systems. Thinking off (model qwen3.5-4b-vision-nothink): a first, faster pass to see which decoding does better before the thinking-on runs. Greedy decoding. A static sem_join of images to full raw
+  record JSON in LOTUS and in palimpzest, each with the same one vision LLM checking every pair. No
+  embedding model, no LOTUS cascade (`cascade_args: null`) and no Abacus optimization (`optimize:
+  false`), so nothing is fit. The methods run one after the other, each in its own environment.
+  The runner starts a fresh vLLM server for each method and shuts it down after, so no server state carries over between methods; do not start one yourself.
+seed: 0
+params:
+  sample_dir: data/smithsonian/samples/per-unit-5_max-jpgs-5_seed-0
+  train_fraction: 0.0  # nothing is fit, so every pair is joined and scored
+  model_keys: [qwen3.5-4b-vision-nothink]  # thinking off
+  embedding_model: null
+  # Sent verbatim to both systems, placeholders included: LOTUS labels its inputs [Image] and
+  # [Record]; palimpzest lists its fields as `image` and `record`
+  join_condition: "The {image} is one of the images filed under the catalog record {record}."
+  methods: [lotus, abacus]
+  # Applied to every LLM call in both systems (bench_extract.linkers.call_log), replacing each
+  # system's own choice. Greedy decoding, as in SemBench, for reproducibility
+  sampling:
+    temperature: 0.0
+  # Client-side limit on one LLM call, applied to every call in both systems (replacing the
+  # 600 s both inherit): long enough that max_tokens (16,384), not the clock, ends a long answer
+  request_timeout_seconds: 7200
+  method_kwargs:
+  # Calls at once: 20 in both systems, set through each one's own option (as in SemBench); this
+  # GPU is saturated well below the systems' default of 64, which only slows every call down
+    lotus:
+      cascade_args: null
+      lm_kwargs:
+        max_ctx_len: 65536
+        max_batch_size: 20
+    abacus:
+      optimize: false
+      policy: {name: MaxQuality}
+      pz_config:
+        seed: 0
+        max_workers: 20
+        join_parallelism: 20

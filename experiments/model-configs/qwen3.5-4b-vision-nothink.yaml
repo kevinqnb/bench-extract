@@ -1,0 +1,30 @@
+kind: llm
+key: qwen3.5-4b-vision-nothink
+model: Qwen/Qwen3.5-4B
+served_model_name: qwen3.5-4b-vision-nothink
+role: candidate
+serving: external
+base_url_env: BENCH_EXTRACT_QWEN3_5_4B_VISION_NOTHINK_BASE_URL
+hardware:
+  device: cuda
+  min_vram_gb: 24
+  gpu_count: 1
+  gpu_compute_capability: "8.0"
+  max_walltime: "12:00:00"
+  notes: >-
+    ~9GB of bf16 weights plus the vision tower and KV cache; any 24GB+ GPU. Run so far on a DGX
+    Spark (128GB memory shared by CPU and GPU), started directly with serve_model.py.
+vllm_args: [
+  "--max-model-len", "65536",
+  "--reasoning-parser", "qwen3",
+  "--gpu-memory-utilization", "0.5",
+]
+# Thinking off: the model answers directly, with no reasoning phase. Same weights and serving
+# as qwen3.5-4b-vision (thinking on), under its own served name.
+extra_body:
+  chat_template_kwargs:
+    enable_thinking: false
+max_tokens: 16384
+notes: >-
+  qwen3.5-4b-vision with thinking turned off (chat_template_kwargs.enable_thinking: false); everything
+  else, including max_tokens, is the same, so the two differ only in whether the model reasons first.
