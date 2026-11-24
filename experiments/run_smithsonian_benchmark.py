@@ -53,6 +53,7 @@ DEFAULT_OUTPUT_ROOT = REPO_ROOT / "experiments" / "results" / "benchmark"
 GOLD_PAIRS_NAME = "gold_pairs.csv"
 PAIR_COLUMNS = ["method", "image_id", "record_id", "correct"]
 CALLS_NAME = "calls.csv"
+LIVE_CALLS_NAME = "calls.live.csv"  # appended to call by call during a join
 # Versions recorded in run.json
 RELEVANT_PACKAGES = [
     "pandas", "litellm", "sentence-transformers", "lotus-ai", "palimpzest",
@@ -268,20 +269,24 @@ def fit_link_and_score(
     train: LinkageTables,
     test: LinkageTables,
     sampling: dict,
+    live_calls_path: Path,
 ) -> tuple[dict[str, float], list[dict], list[dict]]:
     """Returns the method's metrics.json entries and its pairs.csv and
-    calls.csv rows. `sampling` is applied to every LLM call of the join"""
+    calls.csv rows. `sampling` is applied to every LLM call of the join;
+    each call is appended to live_calls_path as it finishes"""
     # litellm is only in a method's own environment, not the parent's
     from bench_extract.linkers import call_log
 
     print(f"fitting {method!r}...")
     linker.fit(train.images, train.records, train.gold_pairs)
     print(f"joining with {method!r}...")
-    with call_log.tracking(test.records, sampling) as calls:
+    # tracking() matches image files to pixels before the clock starts
+    with call_log.tracking(
+        test.images, test.records, sampling, live_calls_path
+    ) as calls:
         started = time.perf_counter()
         result = linker.link(test.images, test.records)
         elapsed_seconds = time.perf_counter() - started
-    calls.resolve_images(test.images)  # off the clock
     if result.plan:
         print(result.plan)
     # A pair whose call failed or hit the token cap has no answer: whatever
@@ -341,8 +346,11 @@ def run_method(
             params["join_condition"],
             **params["method_kwargs"][method],
         )
+        artifacts_dir = run_dir / "artifacts"
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
         metrics, pair_rows, call_rows = fit_link_and_score(
-            method, linker, train, test, params["sampling"]
+            method, linker, train, test, params["sampling"],
+            artifacts_dir / LIVE_CALLS_NAME,
         )
     write_run_outputs(run_dir, metrics, pair_rows, manifest, "success")
     write_call_rows(

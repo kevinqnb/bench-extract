@@ -11,6 +11,11 @@ the system's output. Those pairs are listed in calls.csv, not guessed.
 The wrapper also applies the experiment's sampling settings to every call,
 so both systems decode identically whatever their own defaults are (both
 hard-code temperature 0).
+
+Each call is also appended to a live CSV the moment it finishes, so a long
+join can be watched as it runs and what it did survives a crash. Its
+`answer` column is the model's TRUE/FALSE as this log reads it, for
+watching only: the system's own decision (pairs.csv) is what is scored.
 """
 
 from __future__ import annotations
@@ -19,10 +24,13 @@ import base64
 import contextlib
 import dataclasses
 import hashlib
+import csv
 import io
 import json
+import re
 import threading
 import time
+from pathlib import Path
 from typing import Any, Iterator
 
 import litellm
@@ -47,9 +55,12 @@ DATA_URL_SEPARATOR = ","
 # a vLLM extension and travels in extra_body
 OPENAI_SAMPLING_PARAMS = {"temperature", "top_p", "presence_penalty", "seed"}
 CALL_COLUMNS = [
-    "image_id", "record_id", "status", "started_seconds", "seconds",
+    "image_id", "record_id", "status", "answer", "started_seconds", "seconds",
     "finish_reason", "prompt_tokens", "completion_tokens", "error",
 ]
+# "Answer: True" (LOTUS) / "ANSWER: TRUE" (palimpzest); the last one counts
+ANSWER_PATTERN = re.compile(r"answer\s*:\s*\**\s*(true|false)\b", re.IGNORECASE)
+BARE_ANSWERS = {"true", "false"}
 
 @dataclasses.dataclass
 class Call:
@@ -62,7 +73,8 @@ class Call:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     error: str = ""
-    image_id: str | None = None  # filled in after the join
+    answer: str = ""  # "true" / "false" as read from the reply, else ""
+    image_id: str | None = None
 
 def pixel_hash(image: Any) -> str:
     return hashlib.sha1(image.convert("RGB").tobytes()).hexdigest()
@@ -94,6 +106,16 @@ def message_parts(messages: list[dict]) -> tuple[str, list[str]]:
                 texts.append(part.get("text") or "")
     return "\n".join(texts), image_urls
 
+def read_answer(content: str | None) -> str:
+    """The reply's final TRUE/FALSE, lower-cased, or "" if it has none"""
+    if not content:
+        return ""
+    matches = ANSWER_PATTERN.findall(content)
+    if matches:
+        return matches[-1].lower()
+    bare = content.strip().lower()
+    return bare if bare in BARE_ANSWERS else ""
+
 def apply_sampling(kwargs: dict, sampling: dict[str, Any]) -> dict:
     """A copy of a litellm.completion call's kwargs with `sampling` set,
     replacing whatever the system chose"""
@@ -109,8 +131,15 @@ def apply_sampling(kwargs: dict, sampling: dict[str, Any]) -> dict:
     return kwargs
 
 class CallLog:
-    """Thread-safe list of the calls made while `tracking()` is active"""
-    def __init__(self, records: pd.DataFrame, sampling: dict[str, Any]):
+    """Thread-safe list of the calls made while `tracking()` is active,
+    each also appended to `live_path` as it finishes"""
+    def __init__(
+        self,
+        images: pd.DataFrame,
+        records: pd.DataFrame,
+        sampling: dict[str, Any],
+        live_path: Path,
+    ):
         self.sampling = dict(sampling)
         # A record shows up in a prompt verbatim (LOTUS) or JSON-escaped as
         # a string value (palimpzest)
@@ -120,31 +149,57 @@ class CallLog:
                 records[RECORD_ID_COLUMN], records[RECORD_COLUMN]
             )
         }
+        self.image_ids_by_pixels = image_ids_by_pixels(images)
+        self.image_ids: dict[str, str | None] = {}  # image_key -> image_id
         self.calls: list[Call] = []
-        self.sample_image_urls: dict[str, str] = {}  # image_key -> one URL
         self.lock = threading.Lock()
+        self.live_file = open(live_path, "w", newline="")
+        self.live_writer = csv.DictWriter(self.live_file, fieldnames=CALL_COLUMNS)
+        self.live_writer.writeheader()
+        self.live_file.flush()
         self.started = time.perf_counter()
 
-    def identify(self, messages: list[dict]) -> tuple[str | None, str | None]:
-        """(image_key, record_id) of the pair a request asks about"""
+    def identify(
+        self, messages: list[dict]
+    ) -> tuple[str | None, str | None, str | None]:
+        """(image_key, record_id, image data URL) of the pair a request asks
+        about; the URL only for an image not seen before"""
         text, image_urls = message_parts(messages)
         record_ids = [
             record_id
             for record_id, forms in self.record_texts.items()
             if any(form in text for form in forms)
         ]
-        image_key = None
+        image_key, new_url = None, None
         if len(image_urls) == 1:
             image_key = hashlib.sha1(image_urls[0].encode()).hexdigest()
             with self.lock:
-                self.sample_image_urls.setdefault(image_key, image_urls[0])
+                if image_key not in self.image_ids:
+                    self.image_ids[image_key] = None  # claimed, resolving
+                    new_url = image_urls[0]
         record_id = record_ids[0] if len(record_ids) == 1 else None
-        return image_key, record_id
+        return image_key, record_id, new_url
+
+    def resolve_image(self, image_key: str, url: str) -> None:
+        """Matches an image, the first time it is sent, to its file by its
+        decoded pixels (once per image)"""
+        from PIL import Image
+
+        data = base64.b64decode(url.split(DATA_URL_SEPARATOR, 1)[1])
+        image_id = self.image_ids_by_pixels.get(
+            pixel_hash(Image.open(io.BytesIO(data)))
+        )
+        with self.lock:
+            self.image_ids[image_key] = image_id
 
     def wrap(self, completion):
         def tracked_completion(*args, **kwargs):
             kwargs = apply_sampling(kwargs, self.sampling)
-            image_key, record_id = self.identify(kwargs.get("messages") or [])
+            image_key, record_id, new_url = self.identify(
+                kwargs.get("messages") or []
+            )
+            if new_url is not None:  # once per image, before its first call
+                self.resolve_image(image_key, new_url)
             started = time.perf_counter()
             call = Call(
                 image_key=image_key,
@@ -163,19 +218,21 @@ class CallLog:
                     else STATUS_ERROR
                 )
                 call.error = f"{type(exc).__name__}: {exc}"[:500]
-                self.append(call)
-                return empty_response(kwargs.get("model"))
-            call.seconds = time.perf_counter() - started
-            choice = response.choices[0]
-            call.finish_reason = choice.finish_reason
-            usage = getattr(response, "usage", None)
-            if usage is not None:
-                call.prompt_tokens = usage.prompt_tokens or 0
-                call.completion_tokens = usage.completion_tokens or 0
-            if choice.finish_reason == TRUNCATED_FINISH_REASON:
-                call.status = STATUS_TRUNCATED
-                if choice.message.content is None:  # LOTUS raises on None
-                    choice.message.content = ""
+                response = empty_response(kwargs.get("model"))
+            else:
+                call.seconds = time.perf_counter() - started
+                choice = response.choices[0]
+                call.finish_reason = choice.finish_reason
+                usage = getattr(response, "usage", None)
+                if usage is not None:
+                    call.prompt_tokens = usage.prompt_tokens or 0
+                    call.completion_tokens = usage.completion_tokens or 0
+                if choice.finish_reason == TRUNCATED_FINISH_REASON:
+                    call.status = STATUS_TRUNCATED
+                    if choice.message.content is None:  # LOTUS raises on None
+                        choice.message.content = ""
+                else:
+                    call.answer = read_answer(choice.message.content)
             self.append(call)
             return response
 
@@ -183,21 +240,28 @@ class CallLog:
 
     def append(self, call: Call) -> None:
         with self.lock:
+            call.image_id = self.image_ids.get(call.image_key)
             self.calls.append(call)
+            # an image still being matched by another thread's first call
+            # (seconds, against minutes per call) is written by finish()
+            if call.image_id is not None or call.image_key is None:
+                self.write_live(call)
 
-    def resolve_images(self, images: pd.DataFrame) -> None:
-        """Fills in each call's image_id (after the join, off the clock)"""
-        from PIL import Image
+    def write_live(self, call: Call) -> None:
+        self.live_writer.writerow(
+            {column: getattr(call, column) for column in CALL_COLUMNS}
+        )
+        self.live_file.flush()
 
-        by_pixels = image_ids_by_pixels(images)
-        image_ids = {}
-        for image_key, url in self.sample_image_urls.items():
-            data = base64.b64decode(url.split(DATA_URL_SEPARATOR, 1)[1])
-            image_ids[image_key] = by_pixels.get(
-                pixel_hash(Image.open(io.BytesIO(data)))
-            )
-        for call in self.calls:
-            call.image_id = image_ids.get(call.image_key)
+    def finish(self) -> None:
+        """Writes any call whose image was still being matched when it
+        finished, and closes the live file"""
+        with self.lock:
+            for call in self.calls:
+                if call.image_id is None and call.image_key is not None:
+                    call.image_id = self.image_ids.get(call.image_key)
+                    self.write_live(call)
+            self.live_file.close()
 
     def unanswered_pairs(self) -> set[tuple[str, str]]:
         return {
@@ -244,14 +308,18 @@ def empty_response(model: str | None) -> litellm.ModelResponse:
 
 @contextlib.contextmanager
 def tracking(
-    records: pd.DataFrame, sampling: dict[str, Any]
+    images: pd.DataFrame,
+    records: pd.DataFrame,
+    sampling: dict[str, Any],
+    live_path: Path,
 ) -> Iterator[CallLog]:
-    """Records every litellm.completion call made inside the block, and
-    applies `sampling` to each"""
-    log = CallLog(records, sampling)
+    """Records every litellm.completion call made inside the block, applies
+    `sampling` to each, and appends each to `live_path` as it finishes"""
+    log = CallLog(images, records, sampling, live_path)
     original = litellm.completion
     litellm.completion = log.wrap(original)
     try:
         yield log
     finally:
         litellm.completion = original
+        log.finish()

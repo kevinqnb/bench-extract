@@ -260,13 +260,47 @@ def make_linker(method: str):
         optimize=False, policy={"name": "MaxQuality"}, pz_config={"seed": 0},
     )
 
+@pytest.mark.parametrize("method", ["lotus", "abacus"])
+def test_each_call_is_written_to_the_live_log_as_it_finishes(
+    method, tables, tmp_path
+):
+    pytest.importorskip({"lotus": "lotus", "abacus": "palimpzest"}[method])
+    live_path = tmp_path / "calls.live.csv"
+    live_rows_during_join = []
+
+    def completion(**kwargs):
+        with open(live_path) as live_file:  # written call by call
+            live_rows_during_join.append(len(live_file.readlines()) - 1)
+        return failing_completion(**kwargs)
+
+    empty = runner.LinkageTables(
+        images=tables.images[:0], records=tables.records[:0], gold_pairs=set()
+    )
+    with mock.patch("litellm.completion", completion):
+        metrics, pair_rows, call_rows = runner.fit_link_and_score(
+            method, make_linker(method), empty, tables,
+            {"temperature": 0.0}, live_path,
+        )
+    predicted = {(row["image_id"], row["record_id"]) for row in pair_rows}
+    assert predicted == tables.gold_pairs - {TIMED_OUT_PAIR}
+    assert max(live_rows_during_join) > 0
+    with open(live_path, newline="") as live_file:
+        live_rows = list(csv.DictReader(live_file))
+    assert len(live_rows) == len(call_rows) == N_RECORDS ** 2
+    answers = {
+        (row["image_id"], row["record_id"]): row["answer"] for row in live_rows
+    }
+    assert answers[TIMED_OUT_PAIR] == "" and answers[TRUNCATED_PAIR] == ""
+    for pair in tables.gold_pairs - {TIMED_OUT_PAIR}:
+        assert answers[pair] == "true"
+
 SAMPLING = {
     "temperature": 1.0, "top_p": 0.95, "presence_penalty": 1.5, "seed": 0,
     "top_k": 20, "min_p": 0.0, "repetition_penalty": 1.0,
 }
 
 @pytest.mark.parametrize("method", ["lotus", "abacus"])
-def test_config_sampling_replaces_each_systems_own(method, tables):
+def test_config_sampling_replaces_each_systems_own(method, tables, tmp_path):
     """Both systems hard-code temperature 0; the config's sampling wins on
     every call, standard parameters top-level and vLLM ones in extra_body"""
     pytest.importorskip({"lotus": "lotus", "abacus": "palimpzest"}[method])
@@ -285,7 +319,9 @@ def test_config_sampling_replaces_each_systems_own(method, tables):
         images=tables.images[:0], records=tables.records[:0], gold_pairs=set()
     )
     with mock.patch("litellm.completion", recording_completion):
-        runner.fit_link_and_score(method, linker, empty, tables, SAMPLING)
+        runner.fit_link_and_score(
+            method, linker, empty, tables, SAMPLING, tmp_path / "calls.live.csv"
+        )
     assert len(sent) == N_RECORDS ** 2
     for kwargs in sent:
         assert kwargs["temperature"] == 1.0
@@ -299,7 +335,7 @@ def test_config_sampling_replaces_each_systems_own(method, tables):
 
 @pytest.mark.parametrize("method", ["lotus", "abacus"])
 def test_a_failed_or_truncated_call_leaves_its_pair_unanswered(
-    method, tables
+    method, tables, tmp_path
 ):
     """Neither system decides a pair whose call failed: LOTUS does not abort
     its join, and the pair is left out of the output and listed instead"""
@@ -309,7 +345,8 @@ def test_a_failed_or_truncated_call_leaves_its_pair_unanswered(
     )
     with mock.patch("litellm.completion", failing_completion):
         metrics, pair_rows, call_rows = runner.fit_link_and_score(
-            method, make_linker(method), empty, tables, {"temperature": 0.0}
+            method, make_linker(method), empty, tables, {"temperature": 0.0},
+            tmp_path / "calls.live.csv",
         )
     predicted = {(row["image_id"], row["record_id"]) for row in pair_rows}
     assert predicted == tables.gold_pairs - {TIMED_OUT_PAIR}
