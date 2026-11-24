@@ -279,7 +279,7 @@ def test_each_call_is_written_to_the_live_log_as_it_finishes(
     with mock.patch("litellm.completion", completion):
         metrics, pair_rows, call_rows = runner.fit_link_and_score(
             method, make_linker(method), empty, tables,
-            {"temperature": 0.0}, live_path,
+            {"temperature": 0.0}, TIMEOUT_SECONDS, live_path,
         )
     predicted = {(row["image_id"], row["record_id"]) for row in pair_rows}
     assert predicted == tables.gold_pairs - {TIMED_OUT_PAIR}
@@ -293,6 +293,44 @@ def test_each_call_is_written_to_the_live_log_as_it_finishes(
     assert answers[TIMED_OUT_PAIR] == "" and answers[TRUNCATED_PAIR] == ""
     for pair in tables.gold_pairs - {TIMED_OUT_PAIR}:
         assert answers[pair] == "true"
+
+TIMEOUT_SECONDS = 7200
+CONCURRENCY = 3
+CONCURRENCY_KWARGS = {  # each system's own setting for calls at once
+    "lotus": {"cascade_args": None, "lm_kwargs": {"max_batch_size": CONCURRENCY}},
+    "abacus": {
+        "optimize": False, "policy": {"name": "MaxQuality"},
+        "pz_config": {
+            "seed": 0, "max_workers": CONCURRENCY,
+            "join_parallelism": CONCURRENCY,
+        },
+    },
+}
+
+@pytest.mark.parametrize("method", ["lotus", "abacus"])
+def test_each_systems_concurrency_setting_bounds_calls_in_flight(
+    method, tables, tmp_path
+):
+    pytest.importorskip({"lotus": "lotus", "abacus": "palimpzest"}[method])
+    import time as time_module
+
+    def slow_completion(**kwargs):
+        time_module.sleep(0.05)
+        return failing_completion(**kwargs)
+
+    linker = runner.load_linker_class(method)(
+        [link_model()], None, JOIN_CONDITION, **CONCURRENCY_KWARGS[method]
+    )
+    empty = runner.LinkageTables(
+        images=tables.images[:0], records=tables.records[:0], gold_pairs=set()
+    )
+    with mock.patch("litellm.completion", slow_completion):
+        metrics, _, call_rows = runner.fit_link_and_score(
+            method, linker, empty, tables, {"temperature": 0.0},
+            TIMEOUT_SECONDS, tmp_path / "calls.live.csv",
+        )
+    assert 1 < metrics[f"{method}_max_in_flight_calls"] <= CONCURRENCY
+    assert max(row["in_flight"] for row in call_rows) <= CONCURRENCY
 
 SAMPLING = {
     "temperature": 1.0, "top_p": 0.95, "presence_penalty": 1.5, "seed": 0,
@@ -320,10 +358,12 @@ def test_config_sampling_replaces_each_systems_own(method, tables, tmp_path):
     )
     with mock.patch("litellm.completion", recording_completion):
         runner.fit_link_and_score(
-            method, linker, empty, tables, SAMPLING, tmp_path / "calls.live.csv"
+            method, linker, empty, tables, SAMPLING, TIMEOUT_SECONDS,
+            tmp_path / "calls.live.csv",
         )
     assert len(sent) == N_RECORDS ** 2
     for kwargs in sent:
+        assert kwargs["timeout"] == TIMEOUT_SECONDS
         assert kwargs["temperature"] == 1.0
         assert kwargs["top_p"] == 0.95
         assert kwargs["presence_penalty"] == 1.5
@@ -346,7 +386,7 @@ def test_a_failed_or_truncated_call_leaves_its_pair_unanswered(
     with mock.patch("litellm.completion", failing_completion):
         metrics, pair_rows, call_rows = runner.fit_link_and_score(
             method, make_linker(method), empty, tables, {"temperature": 0.0},
-            tmp_path / "calls.live.csv",
+            TIMEOUT_SECONDS, tmp_path / "calls.live.csv",
         )
     predicted = {(row["image_id"], row["record_id"]) for row in pair_rows}
     assert predicted == tables.gold_pairs - {TIMED_OUT_PAIR}

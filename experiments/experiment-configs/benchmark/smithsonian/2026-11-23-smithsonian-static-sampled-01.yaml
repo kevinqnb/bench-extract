@@ -27,13 +27,21 @@ params:
     presence_penalty: 1.5
     repetition_penalty: 1.0
     seed: 0
+  # Client-side limit on one LLM call, applied to every call in both systems (replacing the
+  # 600 s both inherit): long enough that max_tokens (16,384), not the clock, ends a long answer
+  request_timeout_seconds: 7200
   method_kwargs:
+  # Calls at once: 20 in both systems, set through each one's own option (as in SemBench); this
+  # GPU is saturated well below the systems' default of 64, which only slows every call down
     lotus:
       cascade_args: null
       lm_kwargs:
         max_ctx_len: 65536
+        max_batch_size: 20
     abacus:
       optimize: false
       policy: {name: MaxQuality}
       pz_config:
         seed: 0
+        max_workers: 20
+        join_parallelism: 20

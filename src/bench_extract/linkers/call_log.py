@@ -8,9 +8,11 @@ call returns an empty reply instead of raising (LOTUS would otherwise abort
 its whole join), and the runner removes every pair without an answer from
 the system's output. Those pairs are listed in calls.csv, not guessed.
 
-The wrapper also applies the experiment's sampling settings to every call,
-so both systems decode identically whatever their own defaults are (both
-hard-code temperature 0).
+The wrapper also applies the experiment's sampling settings and per-call
+timeout to every call, so both systems decode identically and wait equally
+long whatever their own defaults are (both hard-code temperature 0 and
+inherit a 600 s client timeout). It counts the calls in flight, so the
+concurrency each system actually reaches is measured, not assumed.
 
 Each call is also appended to a live CSV the moment it finishes, so a long
 join can be watched as it runs and what it did survives a crash. Its
@@ -55,7 +57,8 @@ DATA_URL_SEPARATOR = ","
 # a vLLM extension and travels in extra_body
 OPENAI_SAMPLING_PARAMS = {"temperature", "top_p", "presence_penalty", "seed"}
 CALL_COLUMNS = [
-    "image_id", "record_id", "status", "answer", "started_seconds", "seconds",
+    "image_id", "record_id", "status", "answer", "in_flight",
+    "started_seconds", "seconds",
     "finish_reason", "prompt_tokens", "completion_tokens", "error",
 ]
 # "Answer: True" (LOTUS) / "ANSWER: TRUE" (palimpzest); the last one counts
@@ -74,6 +77,7 @@ class Call:
     completion_tokens: int = 0
     error: str = ""
     answer: str = ""  # "true" / "false" as read from the reply, else ""
+    in_flight: int = 0  # calls running when this one was sent, itself included
     image_id: str | None = None
 
 def pixel_hash(image: Any) -> str:
@@ -138,9 +142,13 @@ class CallLog:
         images: pd.DataFrame,
         records: pd.DataFrame,
         sampling: dict[str, Any],
+        request_timeout_seconds: float,
         live_path: Path,
     ):
         self.sampling = dict(sampling)
+        self.request_timeout_seconds = request_timeout_seconds
+        self.in_flight = 0
+        self.max_in_flight = 0
         # A record shows up in a prompt verbatim (LOTUS) or JSON-escaped as
         # a string value (palimpzest)
         self.record_texts = {
@@ -195,11 +203,16 @@ class CallLog:
     def wrap(self, completion):
         def tracked_completion(*args, **kwargs):
             kwargs = apply_sampling(kwargs, self.sampling)
+            kwargs["timeout"] = self.request_timeout_seconds
             image_key, record_id, new_url = self.identify(
                 kwargs.get("messages") or []
             )
             if new_url is not None:  # once per image, before its first call
                 self.resolve_image(image_key, new_url)
+            with self.lock:
+                self.in_flight += 1
+                in_flight = self.in_flight
+                self.max_in_flight = max(self.max_in_flight, in_flight)
             started = time.perf_counter()
             call = Call(
                 image_key=image_key,
@@ -207,6 +220,7 @@ class CallLog:
                 started_seconds=started - self.started,
                 seconds=0.0,
                 status=STATUS_OK,
+                in_flight=in_flight,
             )
             try:
                 response = completion(*args, **kwargs)
@@ -240,6 +254,7 @@ class CallLog:
 
     def append(self, call: Call) -> None:
         with self.lock:
+            self.in_flight -= 1
             call.image_id = self.image_ids.get(call.image_key)
             self.calls.append(call)
             # an image still being matched by another thread's first call
@@ -293,6 +308,7 @@ class CallLog:
             "max_call_seconds": max(
                 (call.seconds for call in self.calls), default=0.0
             ),
+            "max_in_flight_calls": self.max_in_flight,
         }
 
 def empty_response(model: str | None) -> litellm.ModelResponse:
@@ -311,11 +327,13 @@ def tracking(
     images: pd.DataFrame,
     records: pd.DataFrame,
     sampling: dict[str, Any],
+    request_timeout_seconds: float,
     live_path: Path,
 ) -> Iterator[CallLog]:
     """Records every litellm.completion call made inside the block, applies
-    `sampling` to each, and appends each to `live_path` as it finishes"""
-    log = CallLog(images, records, sampling, live_path)
+    `sampling` and the timeout to each, and appends each to `live_path` as
+    it finishes"""
+    log = CallLog(images, records, sampling, request_timeout_seconds, live_path)
     original = litellm.completion
     litellm.completion = log.wrap(original)
     try:
