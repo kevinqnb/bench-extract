@@ -203,6 +203,7 @@ def test_runner_runs_each_method_in_its_environment(sample_dir, tmp_path):
 
 TIMED_OUT_PAIR = ("media/img_1.png", "rec_1")  # a gold pair
 TRUNCATED_PAIR = ("media/img_2.png", "rec_3")  # not a gold pair
+EMPTY_PAIR = ("media/img_3.png", "rec_0")  # not a gold pair: stops, writes nothing
 
 def pair_of(messages: list[dict]) -> tuple[str, str]:
     """(image_id, record_id) a stub prompt asks about, in the fixture's ids"""
@@ -237,6 +238,8 @@ def failing_completion(**kwargs):
     )
     if pair == TRUNCATED_PAIR:
         content, finish_reason = None, "length"
+    if pair == EMPTY_PAIR:
+        content, finish_reason = None, "stop"
     return litellm.ModelResponse(
         choices=[{
             "message": {"role": "assistant", "content": content},
@@ -416,7 +419,8 @@ def test_a_failed_or_truncated_call_leaves_its_pair_unanswered(
     assert metrics[f"{method}_n_calls"] == N_RECORDS ** 2
     assert metrics[f"{method}_n_timeouts"] == 1
     assert metrics[f"{method}_n_truncated"] == 1
-    assert metrics[f"{method}_n_unanswered_pairs"] == 2
+    assert metrics[f"{method}_n_empty"] == 1
+    assert metrics[f"{method}_n_unanswered_pairs"] == 3
     assert metrics[f"{method}_n_unidentified_calls"] == 0
     statuses = {
         (row["image_id"], row["record_id"]): row["status"] for row in call_rows
@@ -424,7 +428,8 @@ def test_a_failed_or_truncated_call_leaves_its_pair_unanswered(
     assert len(statuses) == N_RECORDS ** 2  # every pair, each identified
     assert statuses[TIMED_OUT_PAIR] == "timeout"
     assert statuses[TRUNCATED_PAIR] == "truncated"
-    assert set(statuses.values()) == {"ok", "timeout", "truncated"}
+    assert statuses[EMPTY_PAIR] == "empty"
+    assert set(statuses.values()) == {"ok", "timeout", "truncated", "empty"}
 
 class StubServer:
     """Stands in for LocalVLLMServer; records starts and stops in `events`"""

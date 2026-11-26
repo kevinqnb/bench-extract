@@ -47,9 +47,10 @@ from bench_extract.linkers.base import (
 
 STATUS_OK = "ok"
 STATUS_TRUNCATED = "truncated"  # stopped at max_tokens: no final answer
+STATUS_EMPTY = "empty"  # stopped on its own but wrote no answer (e.g. only thinking)
 STATUS_TIMEOUT = "timeout"
 STATUS_ERROR = "error"
-UNANSWERED_STATUSES = {STATUS_TRUNCATED, STATUS_TIMEOUT, STATUS_ERROR}
+UNANSWERED_STATUSES = {STATUS_TRUNCATED, STATUS_EMPTY, STATUS_TIMEOUT, STATUS_ERROR}
 TRUNCATED_FINISH_REASON = "length"
 DATA_URL_SEPARATOR = ","
 # Sampling settings litellm forwards as standard OpenAI parameters for a
@@ -250,10 +251,14 @@ class CallLog:
                     call.completion_tokens = usage.completion_tokens or 0
                 if choice.finish_reason == TRUNCATED_FINISH_REASON:
                     call.status = STATUS_TRUNCATED
-                    if choice.message.content is None:  # LOTUS raises on None
-                        choice.message.content = ""
+                elif choice.message.content is None:
+                    call.status = STATUS_EMPTY
                 else:
                     call.answer = read_answer(choice.message.content)
+                if choice.message.content is None:
+                    # LOTUS raises on None, failing its whole join; the pair
+                    # is left unanswered instead (see UNANSWERED_STATUSES)
+                    choice.message.content = ""
                 call.reply_tail = (choice.message.content or "")[-REPLY_TAIL_CHARS:]
             self.append(call)
             return response
@@ -306,6 +311,7 @@ class CallLog:
         return {
             "n_calls": len(self.calls),
             "n_truncated": statuses.count(STATUS_TRUNCATED),
+            "n_empty": statuses.count(STATUS_EMPTY),
             "n_timeouts": statuses.count(STATUS_TIMEOUT),
             "n_errors": statuses.count(STATUS_ERROR),
             "n_unanswered_pairs": len(self.unanswered_pairs()),
