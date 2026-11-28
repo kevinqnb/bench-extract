@@ -1,0 +1,48 @@
+id: 2026-11-28-smithsonian-static-think-mtp-sampled-01
+project: bench-extract
+description: >-
+  Smithsonian image <-> record linkage on the full sample (227 images x 136 records, 30,872 pairs),
+  thinking on, sampled with Qwen3.5's recommended thinking settings, MTP speculative decoding, 16
+  calls at once in both systems: the settings of 2026-11-25-smithsonian-subset-think-mtp-sampled-01,
+  chosen after the subset runs showed sampling matching greedy accuracy without greedy's loops. Same
+  join condition text in both systems. A static sem_join (no embedding model, no LOTUS cascade, no
+  Abacus optimization); each method runs in its own environment on a freshly started vLLM server.
+seed: 0
+params:
+  sample_dir: data/smithsonian/samples/per-unit-5_max-jpgs-5_seed-0
+  train_fraction: 0.0  # nothing is fit, so every pair is joined and scored
+  model_keys: [qwen3.5-4b-vision-mtp]  # thinking on, MTP speculative decoding
+  embedding_model: null
+  # Sent verbatim to both systems, placeholders included: LOTUS labels its inputs [Image] and
+  # [Record]; palimpzest lists its fields as `image` and `record`
+  join_condition: "The {image} is one of the images filed under the catalog record {record}."
+  methods: [lotus, abacus]
+  # Applied to every LLM call in both systems (bench_extract.linkers.call_log), replacing each
+  # system's own choice. Qwen3.5's recommended settings for thinking mode on general tasks (its
+  # model card); seeded per request so a rerun can reproduce it
+  sampling:
+    temperature: 1.0
+    top_p: 0.95
+    top_k: 20
+    min_p: 0.0
+    presence_penalty: 1.5
+    repetition_penalty: 1.0
+    seed: 0
+  # Client-side limit on one LLM call, applied to every call in both systems (replacing the
+  # 600 s both inherit): long enough that max_tokens (16,384), not the clock, ends a long answer
+  request_timeout_seconds: 7200
+  method_kwargs:
+  # Calls at once: 16 in both systems, set through each one's own option. Thinking runs are
+  # generation-bound, so fewer calls at once costs little throughput and holds less memory
+    lotus:
+      cascade_args: null
+      lm_kwargs:
+        max_ctx_len: 65536
+        max_batch_size: 16
+    abacus:
+      optimize: false
+      policy: {name: MaxQuality}
+      pz_config:
+        seed: 0
+        max_workers: 16
+        join_parallelism: 16
