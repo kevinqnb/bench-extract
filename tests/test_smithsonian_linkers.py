@@ -296,11 +296,11 @@ def test_each_call_is_written_to_the_live_log_as_it_finishes(
     assert answers[TIMED_OUT_PAIR] == "" and answers[TRUNCATED_PAIR] == ""
     for pair in tables.gold_pairs - {TIMED_OUT_PAIR}:
         assert answers[pair] == "true"
-    tails = {
-        (row["image_id"], row["record_id"]): row["reply_tail"] for row in live_rows
+    replies = {
+        (row["image_id"], row["record_id"]): row["reply"] for row in live_rows
     }
     some_gold_pair = next(iter(tables.gold_pairs - {TIMED_OUT_PAIR}))
-    assert "TRUE" in tails[some_gold_pair]  # the reply itself is kept
+    assert replies[some_gold_pair] == "ANSWER: TRUE\n---"  # the full reply is kept
 
 @pytest.mark.parametrize("reply, answer", [
     ("Answer: True", "true"),                       # LOTUS
@@ -308,6 +308,10 @@ def test_each_call_is_written_to_the_live_log_as_it_finishes(
     ("TRUE\n---", "true"),                          # palimpzest, thinking off
     ("\n\nFALSE\n---", "false"),
     ("REASONING: it is not true that ...\n\nANSWER: FALSE\n---", "false"),
+    # palimpzest, thinking + sampling: unlabelled verdict on the last line
+    ("...so the records do not match.\n\nFALSE\n---", "false"),
+    ("...it is the same object.\n\nTRUE", "true"),
+    ("Therefore, the image is not one of the files for this record.", ""),
     ("The image shows a towel.", ""),
     ("", ""),
     (None, ""),

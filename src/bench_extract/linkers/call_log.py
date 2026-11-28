@@ -61,7 +61,7 @@ CALL_COLUMNS = [
     "image_id", "record_id", "status", "answer", "in_flight",
     "started_seconds", "seconds",
     "finish_reason", "prompt_tokens", "completion_tokens", "error",
-    "reply_tail",
+    "reply",
 ]
 # "Answer: True" (LOTUS) / "ANSWER: TRUE\n---" (palimpzest); the last one
 # counts. Without a label, a reply that is only TRUE/FALSE, possibly followed
@@ -69,8 +69,7 @@ CALL_COLUMNS = [
 ANSWER_PATTERN = re.compile(r"answer\s*:\s*\**\s*(true|false)\b", re.IGNORECASE)
 BARE_ANSWERS = {"true", "false"}
 END_MARKER_CHARS = " \t\r\n-*."
-# Kept per call so answers can be re-read later without rerunning anything
-REPLY_TAIL_CHARS = 200
+
 
 @dataclasses.dataclass
 class Call:
@@ -84,7 +83,10 @@ class Call:
     completion_tokens: int = 0
     error: str = ""
     answer: str = ""  # "true" / "false" as read from the reply, else ""
-    reply_tail: str = ""  # the reply's last REPLY_TAIL_CHARS characters
+    # The reply's full answer text (not the model's hidden thinking), so any
+    # system's decision can be replayed from the log with that system's own
+    # reading rules if the system itself never writes its results
+    reply: str = ""
     in_flight: int = 0  # calls running when this one was sent, itself included
     image_id: str | None = None
 
@@ -125,8 +127,12 @@ def read_answer(content: str | None) -> str:
     matches = ANSWER_PATTERN.findall(content)
     if matches:
         return matches[-1].lower()
-    bare = content.strip(END_MARKER_CHARS).lower()
-    return bare if bare in BARE_ANSWERS else ""
+    lines = [line for line in content.splitlines() if line.strip(END_MARKER_CHARS)]
+    if not lines:
+        return ""
+    # an unlabelled verdict on the reply's last line ("...reasoning\n\nFALSE\n---")
+    last = lines[-1].strip(END_MARKER_CHARS).lower()
+    return last if last in BARE_ANSWERS else ""
 
 def apply_sampling(kwargs: dict, sampling: dict[str, Any]) -> dict:
     """A copy of a litellm.completion call's kwargs with `sampling` set,
@@ -259,7 +265,7 @@ class CallLog:
                     # LOTUS raises on None, failing its whole join; the pair
                     # is left unanswered instead (see UNANSWERED_STATUSES)
                     choice.message.content = ""
-                call.reply_tail = (choice.message.content or "")[-REPLY_TAIL_CHARS:]
+                call.reply = choice.message.content or ""
             self.append(call)
             return response
 
