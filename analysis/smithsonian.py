@@ -493,7 +493,8 @@ def figure_cache(rows: list[Row], out_dir: Path) -> None:
              ("subset", ("on", "greedy")), ("subset", ("on", "sampled"))]
     labels = ["Full\nno thinking\ngreedy", "Full\nno thinking\nmodel defaults", "Full\nthinking\nmodel defaults",
               "Subset\nthinking\ngreedy", "Subset\nthinking\nmodel defaults"]
-    fig, axes = plt.subplots(1, 2, figsize=(DOUBLE_COLUMN_IN, 2.7))
+    # stacked, so each panel's five three-line labels get the full page width
+    fig, axes = plt.subplots(2, 1, figsize=(DOUBLE_COLUMN_IN, 4.6))
     width, gap = 0.36, 0.05
     for ax, (title, value, ylabel) in zip(axes, [
         ("Prefix-cache hit rate", lambda r: r.prefix_hit_pct, "Mean logged hit rate (%)"),
@@ -509,8 +510,8 @@ def figure_cache(rows: list[Row], out_dir: Path) -> None:
         ax.set_ylabel(ylabel)
         ax.set_ylim(0, 100) if "hit" in title else ax.set_ylim(bottom=0)
         ax.set_title(title, loc="left")
-    header(fig, "Prompt reuse and throughput", system_handles(), legend_y=0.86, note_y=0.915)
-    fig.tight_layout(rect=(0, 0, 1, 0.845))
+    header(fig, "Prompt reuse and throughput", system_handles(), legend_y=0.925, note_y=0.955)
+    fig.tight_layout(rect=(0, 0, 1, 0.91))
     save(fig, out_dir, "cache_throughput")
 
 
