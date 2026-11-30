@@ -382,12 +382,12 @@ def figure_quality(rows: list[Row], scope: str, out_dir: Path) -> None:
 
 
 def figure_precision_recall(rows: list[Row], scope: str, out_dir: Path) -> None:
-    """Points stay at their exact coordinates. A sampled run is a larger
-    tinted ring and a greedy run a solid mark drawn on top, so two runs that
-    coincide show as a mark inside a ring rather than one hiding the other"""
-    fig, ax = plt.subplots(figsize=(SINGLE_COLUMN_IN, 3.1))
-    size = {"greedy": 26, "sampled": 80}
-    for decoding in ("sampled", "greedy"):  # rings first, solid marks on top
+    """One panel per decoding, on identical 0-1 axes. Runs that coincide
+    differ only in decoding, so they land in different panels: every point
+    stays at its exact value and has the same size (size encodes nothing)"""
+    decodings = [("greedy", "Greedy (temperature 0)"), ("sampled", "Model defaults")]
+    fig, axes = plt.subplots(1, 2, figsize=(DOUBLE_COLUMN_IN, 3.0), sharex=True, sharey=True)
+    for ax, (decoding, title) in zip(axes, decodings):
         for condition in CONDITIONS:
             if condition[1] != decoding or (scope == "subset" and not in_subset_figures(condition)):
                 continue
@@ -395,37 +395,32 @@ def figure_precision_recall(rows: list[Row], scope: str, out_dir: Path) -> None:
                 r = pick(rows, scope, method, condition)
                 if r is None or r.pending:
                     continue
-                color = SYSTEM_COLOR[method]
-                face = color if decoding == "greedy" else tint(color, SAMPLED_TINT)
-                ax.scatter(r.recall, r.precision, s=size[decoding], marker=THINKING_MARKER[condition[0]],
-                           facecolor=face, edgecolor=color, linewidth=EDGE if decoding == "sampled" else 0,
-                           zorder=3 if decoding == "sampled" else 4)
-    ax.set_xlim(0, 1.05)
-    ax.set_ylim(0, 1.0)
-    ax.set_xlabel("Recall")
-    ax.set_ylabel("Precision")
-    ax.grid(True, axis="both")
+                style_ = bar_style(method, decoding)
+                ax.scatter(r.recall, r.precision, s=42, marker=THINKING_MARKER[condition[0]],
+                           facecolor=style_["facecolor"], edgecolor=style_["edgecolor"],
+                           linewidth=max(style_["linewidth"], 0.0), zorder=3)
+        ax.set_xlim(0, 1.05)
+        ax.set_ylim(0, 1.0)
+        ax.set_xlabel("Recall")
+        ax.grid(True, axis="both")
+        ax.set_title(title, loc="left")
+    axes[0].set_ylabel("Precision")
     what = "full sample" if scope == "full" else "subset"
-
     fig.suptitle(f"Precision vs. recall, {what}", x=0.01, y=0.995, ha="left", va="top",
                  fontsize=FONT_SIZE + 1.5, fontweight="bold")
-
-    def shape(marker_, label, filled=True, size=6.0):
-        return Line2D([], [], linestyle="", marker=marker_, markersize=size, label=label,
-                      markerfacecolor=INK if filled else "none",
-                      markeredgecolor=INK, markeredgewidth=0 if filled else EDGE)
+    outline = dict(linestyle="", markersize=6, markerfacecolor="none", markeredgecolor=INK, markeredgewidth=0.9)
     groups = [
-        ("System", [Line2D([], [], color=SYSTEM_COLOR[m], linewidth=4, label=SYSTEM_LABEL[m].split(" ")[0])
+        ("System", [Patch(facecolor=SYSTEM_COLOR[m], edgecolor=SYSTEM_COLOR[m], label=SYSTEM_LABEL[m])
                     for m in ("lotus", "abacus")]),
-        ("Thinking", [shape("o", "Off", filled=False), shape("^", "On", filled=False)]),
-        ("Decoding", [shape("o", "Greedy", size=4.5), shape("o", "Model defaults", filled=False, size=7.5)]),
+        ("Thinking", [Line2D([], [], marker="o", label="Off", **outline),
+                      Line2D([], [], marker="^", label="On", **outline)]),
     ]
-    for x, (title, handles) in zip((0.01, 0.34, 0.60), groups):
-        legend = fig.legend(handles=handles, title=title, loc="upper left", bbox_to_anchor=(x, 0.915),
-                            alignment="left", handlelength=1.4, borderaxespad=0, labelspacing=0.3)
+    for x, (title, handles) in zip((0.01, 0.30), groups):
+        legend = fig.legend(handles=handles, title=title, loc="upper left", bbox_to_anchor=(x, 0.92),
+                            alignment="left", ncol=2, handlelength=1.4, borderaxespad=0, columnspacing=1.2)
         legend.get_title().set_fontsize(FONT_SIZE - 1)
         legend.get_title().set_fontweight("bold")
-    fig.tight_layout(rect=(0, 0, 1, 0.80))
+    fig.tight_layout(rect=(0, 0, 1, 0.85))
     save(fig, out_dir, f"precision_recall_{scope}")
 
 
