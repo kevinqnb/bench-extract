@@ -66,6 +66,12 @@ SURFACE = "#ffffff"
 CONDITIONS = [  # (thinking, decoding) in display order
     ("off", "greedy"), ("off", "sampled"), ("on", "greedy"), ("on", "sampled"),
 ]
+# "sampled" runs use the model card's recommended sampling settings: shown
+# as "Model defaults" (the decoding a deployment gets by default), never
+# "sampled", which reads as sub-sampled data
+DECODING_LABEL = {"greedy": "Greedy", "sampled": "Model defaults"}
+DECODING_NOTE = ("Solid: greedy decoding (temperature 0). Tinted outline: model defaults "
+                 "(Qwen3.5's recommended sampling settings).")
 CONDITION_LABEL = {
     ("off", "greedy"): "No thinking\ngreedy", ("off", "sampled"): "No thinking\nsampled",
     ("on", "greedy"): "Thinking\ngreedy", ("on", "sampled"): "Thinking\nsampled",
@@ -170,6 +176,12 @@ def vllm_stats(method_dir: Path) -> tuple[float, float]:
     accepted = [float(a) for a in MTP_ACCEPTANCE.findall(text)]
     return (statistics.mean(hits) if hits else float("nan"),
             statistics.mean(accepted) if accepted else float("nan"))
+
+
+def in_subset_figures(condition: tuple) -> bool:
+    """The subset is shown only for thinking runs: no-thinking runs exist on
+    the full sample, and their subset view would only repeat them"""
+    return condition[0] == "on"
 
 
 def build_row(spec: RunSpec, scope: str) -> Row:
@@ -303,12 +315,22 @@ def bar_handles(decodings=("greedy", "sampled")) -> list:
             for d in decodings for m in ("lotus", "abacus")]
 
 
-def header(fig, title: str, handles: list, ncol: int | None = None, legend_y: float = 0.905) -> None:
-    """Title, then the legend, both above the panels (never inside a plot)"""
+def header(fig, title: str, handles: list, ncol: int | None = None, legend_y: float = 0.905,
+           note: str | None = DECODING_NOTE, note_y: float | None = None) -> None:
+    """Title, a one-line note, then the legend, all above the panels (never
+    inside a plot)"""
     fig.suptitle(title, x=0.01, y=0.995, ha="left", va="top", fontsize=FONT_SIZE + 1.5, fontweight="bold")
+    if note:
+        fig.text(0.01, note_y if note_y is not None else legend_y + 0.04, note, ha="left", va="top",
+                 fontsize=FONT_SIZE - 1, color=INK_2)
     fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(0.01, legend_y),
                ncol=ncol or len(handles), handlelength=1.4, handleheight=0.9,
                columnspacing=1.4, borderaxespad=0)
+
+
+def system_handles() -> list:
+    return [Patch(facecolor=SYSTEM_COLOR[m], edgecolor=SYSTEM_COLOR[m], label=SYSTEM_LABEL[m])
+            for m in ("lotus", "abacus")]
 
 
 def slot_x(group: int, method: str, width: float, gap: float) -> float:
@@ -328,12 +350,12 @@ def grouped_bars(ax, rows: list[Row], scope: str, value, conditions, ylabel, yli
             ax.bar(x, v, width, **bar_style(method, condition[1]))
             if label_values:
                 ax.text(x, v, f"{v:.2f}", ha="center", va="bottom", fontsize=FONT_SIZE - 2, color=INK_2)
-    ax.set_xticks(range(len(conditions)), [c[1].capitalize() for c in conditions])
+    ax.set_xticks(range(len(conditions)), [DECODING_LABEL[c[1]].replace(" ", "\n") for c in conditions])
     for thinking, name in (("off", "No thinking"), ("on", "Thinking")):
         xs = [i for i, c in enumerate(conditions) if c[0] == thinking]
         if xs:
             ax.annotate(name, xy=(sum(xs) / len(xs), 0), xycoords=("data", "axes fraction"),
-                        xytext=(0, -20), textcoords="offset points", ha="center", va="top",
+                        xytext=(0, -28), textcoords="offset points", ha="center", va="top",
                         fontsize=FONT_SIZE - 1, color=INK)
     ax.set_ylabel(ylabel)
     ax.set_xlim(-0.6, len(conditions) - 0.4)
@@ -344,8 +366,9 @@ def grouped_bars(ax, rows: list[Row], scope: str, value, conditions, ylabel, yli
 def figure_quality(rows: list[Row], scope: str, out_dir: Path) -> None:
     images, records, gold = sample_pairs(FULL_SAMPLE if scope == "full" else SUBSET_SAMPLE)
     conditions = [c for c in CONDITIONS
-                  if any(pick(rows, scope, m, c) is not None for m in ("lotus", "abacus"))]
-    fig, axes = plt.subplots(1, 3, figsize=(DOUBLE_COLUMN_IN, 2.5), sharey=True)
+                  if any(pick(rows, scope, m, c) is not None for m in ("lotus", "abacus"))
+                  and (scope == "full" or in_subset_figures(c))]
+    fig, axes = plt.subplots(1, 3, figsize=(DOUBLE_COLUMN_IN, 2.6), sharey=True)
     for ax, (name, value) in zip(axes, [("Precision", lambda r: r.precision),
                                         ("Recall", lambda r: r.recall), ("F1", lambda r: r.f1)]):
         grouped_bars(ax, rows, scope, value, conditions, "Score" if ax is axes[0] else "", ylim=1.0,
@@ -353,8 +376,8 @@ def figure_quality(rows: list[Row], scope: str, out_dir: Path) -> None:
         ax.set_title(name, loc="left")
     what = "full sample" if scope == "full" else "subset"
     header(fig, f"Join quality, {what} ({len(images) * len(records):,} pairs, {len(gold)} correct)",
-           bar_handles())
-    fig.tight_layout(rect=(0, 0, 1, 0.86))
+           system_handles(), legend_y=0.86, note_y=0.915)
+    fig.tight_layout(rect=(0, 0, 1, 0.845))
     save(fig, out_dir, f"quality_{scope}")
 
 
@@ -366,7 +389,7 @@ def figure_precision_recall(rows: list[Row], scope: str, out_dir: Path) -> None:
     size = {"greedy": 26, "sampled": 80}
     for decoding in ("sampled", "greedy"):  # rings first, solid marks on top
         for condition in CONDITIONS:
-            if condition[1] != decoding:
+            if condition[1] != decoding or (scope == "subset" and not in_subset_figures(condition)):
                 continue
             for method in ("lotus", "abacus"):
                 r = pick(rows, scope, method, condition)
@@ -384,19 +407,25 @@ def figure_precision_recall(rows: list[Row], scope: str, out_dir: Path) -> None:
     ax.grid(True, axis="both")
     what = "full sample" if scope == "full" else "subset"
 
-    def marker(method, decoding, shape, label):
-        color = SYSTEM_COLOR[method]
-        return Line2D([], [], linestyle="", marker=shape, label=label,
-                      markersize=4.5 if decoding == "greedy" else 7.5,
-                      markerfacecolor=color if decoding == "greedy" else tint(color, SAMPLED_TINT),
-                      markeredgecolor=color, markeredgewidth=0 if decoding == "greedy" else EDGE)
-    handles = [marker(m, d, "o", f"{SYSTEM_LABEL[m]}, {d}") for d in ("greedy", "sampled") for m in ("lotus", "abacus")]
-    handles += [Line2D([], [], linestyle="", marker="o", markersize=6, markerfacecolor="none",
-                       markeredgecolor=INK, markeredgewidth=0.9, label="No thinking"),
-                Line2D([], [], linestyle="", marker="^", markersize=6, markerfacecolor="none",
-                       markeredgecolor=INK, markeredgewidth=0.9, label="Thinking")]
-    header(fig, f"Precision vs. recall, {what}", handles, ncol=2, legend_y=0.93)
-    fig.tight_layout(rect=(0, 0, 1, 0.79))
+    fig.suptitle(f"Precision vs. recall, {what}", x=0.01, y=0.995, ha="left", va="top",
+                 fontsize=FONT_SIZE + 1.5, fontweight="bold")
+
+    def shape(marker_, label, filled=True, size=6.0):
+        return Line2D([], [], linestyle="", marker=marker_, markersize=size, label=label,
+                      markerfacecolor=INK if filled else "none",
+                      markeredgecolor=INK, markeredgewidth=0 if filled else EDGE)
+    groups = [
+        ("System", [Line2D([], [], color=SYSTEM_COLOR[m], linewidth=4, label=SYSTEM_LABEL[m].split(" ")[0])
+                    for m in ("lotus", "abacus")]),
+        ("Thinking", [shape("o", "Off", filled=False), shape("^", "On", filled=False)]),
+        ("Decoding", [shape("o", "Greedy", size=4.5), shape("o", "Model defaults", filled=False, size=7.5)]),
+    ]
+    for x, (title, handles) in zip((0.01, 0.34, 0.60), groups):
+        legend = fig.legend(handles=handles, title=title, loc="upper left", bbox_to_anchor=(x, 0.915),
+                            alignment="left", handlelength=1.4, borderaxespad=0, labelspacing=0.3)
+        legend.get_title().set_fontsize(FONT_SIZE - 1)
+        legend.get_title().set_fontweight("bold")
+    fig.tight_layout(rect=(0, 0, 1, 0.80))
     save(fig, out_dir, f"precision_recall_{scope}")
 
 
@@ -411,7 +440,7 @@ def figure_time(rows: list[Row], out_dir: Path) -> None:
                 if r is None:
                     continue
                 thinking = "thinking" if condition[0] == "on" else "no thinking"
-                labels.append(f"{SYSTEM_LABEL[method].split(' ')[0]}, {thinking}, {condition[1]}")
+                labels.append(f"{SYSTEM_LABEL[method].split(' ')[0]}, {thinking}, {DECODING_LABEL[condition[1]].lower()}")
                 if not r.pending:
                     style_ = bar_style(method, condition[1])
                     ax.barh(y, r.setup_h, 0.62, color=SURFACE, edgecolor=SYSTEM_COLOR[method],
@@ -429,14 +458,15 @@ def figure_time(rows: list[Row], out_dir: Path) -> None:
         ax.set_title(title, loc="left")
         ax.tick_params(axis="y", length=0)
     setup = Patch(facecolor=SURFACE, edgecolor=INK, hatch="////", linewidth=0.6, label="Setup before first call")
-    header(fig, "Join time", bar_handles() + [setup], ncol=5)
-    fig.tight_layout(rect=(0, 0, 1, 0.86))
+    header(fig, "Join time", system_handles() + [setup], legend_y=0.86, note_y=0.915)
+    fig.tight_layout(rect=(0, 0, 1, 0.845))
     save(fig, out_dir, "time")
 
 
 def figure_loops(rows: list[Row], out_dir: Path) -> None:
-    groups = [("subset", ("on", "greedy"), "Subset\ngreedy"), ("subset", ("on", "sampled"), "Subset\nsampled"),
-              ("full", ("on", "sampled"), "Full sample\nsampled")]
+    groups = [("subset", ("on", "greedy"), "Subset\ngreedy"),
+              ("subset", ("on", "sampled"), "Subset\nmodel defaults"),
+              ("full", ("on", "sampled"), "Full sample\nmodel defaults")]
     fig, ax = plt.subplots(figsize=(SINGLE_COLUMN_IN, 2.5))
     width, gap = 0.36, 0.05
     for group, (scope, condition, _) in enumerate(groups):
@@ -452,7 +482,8 @@ def figure_loops(rows: list[Row], out_dir: Path) -> None:
     ax.set_ylim(0, 5)
     ax.set_ylabel("Calls (%)")
     ax.tick_params(axis="x", length=0)
-    header(fig, "Thinking calls that hit the token cap", bar_handles(), ncol=2, legend_y=0.92)
+    header(fig, "Thinking calls that hit the token cap", system_handles(), legend_y=0.84,
+           note="Solid: greedy (temperature 0). Tinted outline: model defaults.", note_y=0.905)
     fig.tight_layout(rect=(0, 0, 1, 0.80))
     save(fig, out_dir, "loops")
 
@@ -460,8 +491,8 @@ def figure_loops(rows: list[Row], out_dir: Path) -> None:
 def figure_cache(rows: list[Row], out_dir: Path) -> None:
     order = [("full", ("off", "greedy")), ("full", ("off", "sampled")), ("full", ("on", "sampled")),
              ("subset", ("on", "greedy")), ("subset", ("on", "sampled"))]
-    labels = ["Full\nno thinking\ngreedy", "Full\nno thinking\nsampled", "Full\nthinking\nsampled",
-              "Subset\nthinking\ngreedy", "Subset\nthinking\nsampled"]
+    labels = ["Full\nno thinking\ngreedy", "Full\nno thinking\nmodel defaults", "Full\nthinking\nmodel defaults",
+              "Subset\nthinking\ngreedy", "Subset\nthinking\nmodel defaults"]
     fig, axes = plt.subplots(1, 2, figsize=(DOUBLE_COLUMN_IN, 2.7))
     width, gap = 0.36, 0.05
     for ax, (title, value, ylabel) in zip(axes, [
@@ -478,8 +509,8 @@ def figure_cache(rows: list[Row], out_dir: Path) -> None:
         ax.set_ylabel(ylabel)
         ax.set_ylim(0, 100) if "hit" in title else ax.set_ylim(bottom=0)
         ax.set_title(title, loc="left")
-    header(fig, "Prompt reuse and throughput", bar_handles())
-    fig.tight_layout(rect=(0, 0, 1, 0.86))
+    header(fig, "Prompt reuse and throughput", system_handles(), legend_y=0.86, note_y=0.915)
+    fig.tight_layout(rect=(0, 0, 1, 0.845))
     save(fig, out_dir, "cache_throughput")
 
 
@@ -495,7 +526,10 @@ def results_table(rows: list[Row], scope: str) -> list[dict]:
             r = pick(rows, scope, method, condition)
             if r is None:
                 continue
-            base = {"System": SYSTEM_LABEL[method], "Thinking": condition[0], "Decoding": condition[1]}
+            if scope == "subset" and not in_subset_figures(condition):
+                continue
+            base = {"System": SYSTEM_LABEL[method], "Thinking": condition[0],
+                    "Decoding": DECODING_LABEL[condition[1]].lower()}
             if r.pending:
                 out.append(base)  # not finished: left blank
                 continue
@@ -517,7 +551,7 @@ def reliability_table(rows: list[Row]) -> list[dict]:
             continue
         s = r.statuses
         out.append({"Sample": "full" if r.scope == "full" else "subset", "System": SYSTEM_LABEL[r.spec.method],
-                    "Thinking": r.spec.thinking, "Decoding": r.spec.decoding,
+                    "Thinking": r.spec.thinking, "Decoding": DECODING_LABEL[r.spec.decoding].lower(),
                     "Calls": f"{sum(s.values()):,}", "Truncated": s.get("truncated", 0),
                     "Timeouts": s.get("timeout", 0), "Errors": s.get("error", 0), "Empty": s.get("empty", 0),
                     "Slowest call (min)": fmt(r.max_call_min, ".1f"),
@@ -552,15 +586,14 @@ def main() -> None:
     rows = all_rows()
     figure_quality(rows, "subset", args.out_dir)
     figure_quality(rows, "full", args.out_dir)
-    figure_precision_recall(rows, "subset", args.out_dir)
     figure_precision_recall(rows, "full", args.out_dir)
     figure_time(rows, args.out_dir)
     figure_loops(rows, args.out_dir)
     figure_cache(rows, args.out_dir)
     write_table(results_table(rows, "subset"), args.out_dir, "results_subset",
-                "Join results on the subset (4,785 pairs, 87 correct). No-thinking rows are full-sample runs restricted to these pairs, so they carry no timing.")
+                "Thinking runs on the subset (4,785 pairs, 87 correct). Model defaults: Qwen3.5's recommended sampling settings; greedy: temperature 0.")
     write_table(results_table(rows, "full"), args.out_dir, "results_full",
-                "Join results on the full sample (30,872 pairs, 227 correct).")
+                "Join results on the full sample (30,872 pairs, 227 correct). Model defaults: Qwen3.5's recommended sampling settings; greedy: temperature 0.")
     write_table(reliability_table(rows), args.out_dir, "reliability",
                 "Calls without an answer, by cause, per run.")
     for path in sorted(args.out_dir.glob("*")):
