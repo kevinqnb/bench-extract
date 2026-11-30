@@ -18,7 +18,7 @@ decisions replayed from its call log, only where RUNS marks that as exact
 matched its own decisions 662/662 on the completed greedy thinking run).
 Call statuses, timings and tokens come from the call log and metrics.json;
 prefix-cache hit rates and MTP acceptance from each method's vLLM log. Runs
-not finished yet are drawn as "pending", never dropped silently.
+not finished yet are left blank (their row and slot stay, empty).
 
 Subset rows restrict a run's decisions to the subset's 87 images x 55
 records. The no-thinking runs were run on the full sample only, so their
@@ -251,6 +251,27 @@ def own_run(rows: list[Row], scope: str, method: str, condition: tuple) -> Row |
 
 
 # ---------------------------------------------------------------- figures
+# One visual language in every figure: color = system; fill = decoding (solid
+# for greedy, a light tint of the same color with a full outline for
+# sampled); shape = thinking (scatter only; bars put thinking on the x axis).
+# Runs that are alike look alike. Every legend sits outside the plot area
+# and shows marks exactly as drawn. An unfinished run is left blank.
+SAMPLED_TINT = 0.22  # sampled fill: this share of the system color over white
+EDGE = 1.1  # outline width of sampled marks
+
+
+def tint(hex_color: str, share: float) -> tuple:
+    rgb = [int(hex_color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+    return tuple(share * c + (1 - share) for c in rgb)
+
+
+def bar_style(method: str, decoding: str) -> dict:
+    color = SYSTEM_COLOR[method]
+    if decoding == "greedy":
+        return {"facecolor": color, "edgecolor": color, "linewidth": 0}
+    return {"facecolor": tint(color, SAMPLED_TINT), "edgecolor": color, "linewidth": EDGE}
+
+
 def style() -> None:
     families = {f.name for f in font_manager.fontManager.ttflist}
     plt.rcParams.update({
@@ -276,36 +297,37 @@ def save(fig, out_dir: Path, name: str) -> None:
     plt.close(fig)
 
 
-def header(fig, title: str, extra_handles=()) -> None:
-    """Figure title, then one legend row (systems first), then the panels"""
+def bar_handles(decodings=("greedy", "sampled")) -> list:
+    """Legend swatches exactly as bars are drawn: system x decoding"""
+    return [Patch(**bar_style(m, d), label=f"{SYSTEM_LABEL[m]}, {d}")
+            for d in decodings for m in ("lotus", "abacus")]
+
+
+def header(fig, title: str, handles: list, ncol: int | None = None, legend_y: float = 0.905) -> None:
+    """Title, then the legend, both above the panels (never inside a plot)"""
     fig.suptitle(title, x=0.01, y=0.995, ha="left", va="top", fontsize=FONT_SIZE + 1.5, fontweight="bold")
-    systems = [Patch(facecolor=SYSTEM_COLOR[m], label=SYSTEM_LABEL[m]) for m in ("lotus", "abacus")]
-    fig.legend(handles=[*systems, *extra_handles], loc="upper left", bbox_to_anchor=(0.01, 0.905),
-               ncol=len(systems) + len(extra_handles), handlelength=1.2, columnspacing=1.2, borderaxespad=0)
+    fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(0.01, legend_y),
+               ncol=ncol or len(handles), handlelength=1.4, handleheight=0.9,
+               columnspacing=1.4, borderaxespad=0)
 
 
-def system_legend(ax, extra=()) -> None:
-    handles = [Patch(facecolor=SYSTEM_COLOR[m], label=SYSTEM_LABEL[m]) for m in ("lotus", "abacus")]
-    ax.legend(handles=[*handles, *extra], loc="upper left", ncol=len(handles) + len(extra),
-              bbox_to_anchor=(0, 1.02), borderaxespad=0, handlelength=1.2, columnspacing=1.0)
+def slot_x(group: int, method: str, width: float, gap: float) -> float:
+    return group + (-0.5 if method == "lotus" else 0.5) * (width + gap)
 
 
-def grouped_bars(ax, rows: list[Row], value, conditions, ylabel, ylim=None, fmt="{:.2f}", label_values=False):
-    """One group per condition, one bar per system; a pending run is a
-    labelled empty slot, never a zero bar"""
-    width, gap = 0.36, 0.04
-    for c_index, condition in enumerate(conditions):
-        for s_index, method in enumerate(("lotus", "abacus")):
-            x = c_index + (s_index - 0.5) * (width + gap)
-            r = pick(rows, rows[0].scope, method, condition)
+def grouped_bars(ax, rows: list[Row], scope: str, value, conditions, ylabel, ylim=None, label_values=False):
+    """One group per condition, one bar per system; an unfinished run is a
+    blank slot"""
+    width, gap = 0.36, 0.05
+    for group, condition in enumerate(conditions):
+        for method in ("lotus", "abacus"):
+            r = pick(rows, scope, method, condition)
             if r is None or r.pending or value(r) != value(r):
-                ax.text(x, 0, "pending" if r is not None and r.pending else "n/a", rotation=90,
-                        ha="center", va="bottom", fontsize=FONT_SIZE - 2, color=MUTED)
                 continue
-            v = value(r)
-            ax.bar(x, v, width, color=SYSTEM_COLOR[method], linewidth=0)
+            x, v = slot_x(group, method, width, gap), value(r)
+            ax.bar(x, v, width, **bar_style(method, condition[1]))
             if label_values:
-                ax.text(x, v, fmt.format(v), ha="center", va="bottom", fontsize=FONT_SIZE - 2, color=INK_2)
+                ax.text(x, v, f"{v:.2f}", ha="center", va="bottom", fontsize=FONT_SIZE - 2, color=INK_2)
     ax.set_xticks(range(len(conditions)), [c[1].capitalize() for c in conditions])
     for thinking, name in (("off", "No thinking"), ("on", "Thinking")):
         xs = [i for i, c in enumerate(conditions) if c[0] == thinking]
@@ -320,51 +342,67 @@ def grouped_bars(ax, rows: list[Row], value, conditions, ylabel, ylim=None, fmt=
 
 
 def figure_quality(rows: list[Row], scope: str, out_dir: Path) -> None:
-    scoped = [r for r in rows if r.scope == scope]
-    conditions = [c for c in CONDITIONS if any((r.spec.thinking, r.spec.decoding) == c for r in scoped)]
-    fig, axes = plt.subplots(1, 3, figsize=(DOUBLE_COLUMN_IN, 2.4), sharey=True)
+    images, records, gold = sample_pairs(FULL_SAMPLE if scope == "full" else SUBSET_SAMPLE)
+    conditions = [c for c in CONDITIONS
+                  if any(pick(rows, scope, m, c) is not None for m in ("lotus", "abacus"))]
+    fig, axes = plt.subplots(1, 3, figsize=(DOUBLE_COLUMN_IN, 2.5), sharey=True)
     for ax, (name, value) in zip(axes, [("Precision", lambda r: r.precision),
                                         ("Recall", lambda r: r.recall), ("F1", lambda r: r.f1)]):
-        grouped_bars(ax, scoped, value, conditions, "Score" if ax is axes[0] else "", ylim=1.0,
+        grouped_bars(ax, rows, scope, value, conditions, "Score" if ax is axes[0] else "", ylim=1.0,
                      label_values=(name == "F1"))
         ax.set_title(name, loc="left")
-    n_pairs, n_gold = scoped[0].n_pairs, scoped[0].n_gold
     what = "full sample" if scope == "full" else "subset"
-    header(fig, f"Join quality, {what} ({n_pairs:,} pairs, {n_gold} correct)")
-    fig.tight_layout(rect=(0, 0, 1, 0.87))
+    header(fig, f"Join quality, {what} ({len(images) * len(records):,} pairs, {len(gold)} correct)",
+           bar_handles())
+    fig.tight_layout(rect=(0, 0, 1, 0.86))
     save(fig, out_dir, f"quality_{scope}")
 
 
 def figure_precision_recall(rows: list[Row], scope: str, out_dir: Path) -> None:
-    scoped = [r for c in CONDITIONS for m in ("lotus", "abacus")
-              if (r := pick(rows, scope, m, c)) is not None and not r.pending]
-    fig, ax = plt.subplots(figsize=(SINGLE_COLUMN_IN, 2.6))
-    for r in sorted(scoped, key=lambda r: r.spec.decoding):  # hollow (sampled) on top
-        color = SYSTEM_COLOR[r.spec.method]
-        hollow = r.spec.decoding == "sampled"
-        ax.scatter(r.recall, r.precision, s=46 if hollow else 34, marker=THINKING_MARKER[r.spec.thinking],
-                   facecolor="none" if hollow else color, edgecolor=color, linewidth=1.3, zorder=3)
+    """Points stay at their exact coordinates. A sampled run is a larger
+    tinted ring and a greedy run a solid mark drawn on top, so two runs that
+    coincide show as a mark inside a ring rather than one hiding the other"""
+    fig, ax = plt.subplots(figsize=(SINGLE_COLUMN_IN, 3.1))
+    size = {"greedy": 26, "sampled": 80}
+    for decoding in ("sampled", "greedy"):  # rings first, solid marks on top
+        for condition in CONDITIONS:
+            if condition[1] != decoding:
+                continue
+            for method in ("lotus", "abacus"):
+                r = pick(rows, scope, method, condition)
+                if r is None or r.pending:
+                    continue
+                color = SYSTEM_COLOR[method]
+                face = color if decoding == "greedy" else tint(color, SAMPLED_TINT)
+                ax.scatter(r.recall, r.precision, s=size[decoding], marker=THINKING_MARKER[condition[0]],
+                           facecolor=face, edgecolor=color, linewidth=EDGE if decoding == "sampled" else 0,
+                           zorder=3 if decoding == "sampled" else 4)
     ax.set_xlim(0, 1.05)
     ax.set_ylim(0, 1.0)
     ax.set_xlabel("Recall")
     ax.set_ylabel("Precision")
     ax.grid(True, axis="both")
     what = "full sample" if scope == "full" else "subset"
-    ax.set_title(f"Precision vs. recall, {what}", loc="left")
-    systems = [Line2D([], [], color=SYSTEM_COLOR[m], linewidth=3, label=SYSTEM_LABEL[m]) for m in ("lotus", "abacus")]
-    shapes = [Line2D([], [], marker="o", linestyle="", color=INK_2, markersize=5, label="No thinking"),
-              Line2D([], [], marker="^", linestyle="", color=INK_2, markersize=5, label="Thinking"),
-              Line2D([], [], marker="s", linestyle="", markerfacecolor=INK_2, markeredgecolor=INK_2,
-                     markersize=5, label="Greedy (filled)"),
-              Line2D([], [], marker="s", linestyle="", markerfacecolor=SURFACE, markeredgecolor=INK_2,
-                     markersize=5, label="Sampled (hollow)")]
-    ax.legend(handles=systems + shapes, loc="upper right", ncol=1, handlelength=1.2, borderaxespad=0.2)
+
+    def marker(method, decoding, shape, label):
+        color = SYSTEM_COLOR[method]
+        return Line2D([], [], linestyle="", marker=shape, label=label,
+                      markersize=4.5 if decoding == "greedy" else 7.5,
+                      markerfacecolor=color if decoding == "greedy" else tint(color, SAMPLED_TINT),
+                      markeredgecolor=color, markeredgewidth=0 if decoding == "greedy" else EDGE)
+    handles = [marker(m, d, "o", f"{SYSTEM_LABEL[m]}, {d}") for d in ("greedy", "sampled") for m in ("lotus", "abacus")]
+    handles += [Line2D([], [], linestyle="", marker="o", markersize=6, markerfacecolor="none",
+                       markeredgecolor=INK, markeredgewidth=0.9, label="No thinking"),
+                Line2D([], [], linestyle="", marker="^", markersize=6, markerfacecolor="none",
+                       markeredgecolor=INK, markeredgewidth=0.9, label="Thinking")]
+    header(fig, f"Precision vs. recall, {what}", handles, ncol=2, legend_y=0.93)
+    fig.tight_layout(rect=(0, 0, 1, 0.79))
     save(fig, out_dir, f"precision_recall_{scope}")
 
 
 def figure_time(rows: list[Row], out_dir: Path) -> None:
     panels = [("full", "Full sample"), ("subset", "Subset")]
-    fig, axes = plt.subplots(1, 2, figsize=(DOUBLE_COLUMN_IN, 2.4))
+    fig, axes = plt.subplots(1, 2, figsize=(DOUBLE_COLUMN_IN, 2.6))
     for ax, (scope, title) in zip(axes, panels):
         labels, y = [], 0
         for condition in CONDITIONS:
@@ -372,13 +410,13 @@ def figure_time(rows: list[Row], out_dir: Path) -> None:
                 r = own_run(rows, scope, method, condition)
                 if r is None:
                     continue
-                labels.append(f"{SYSTEM_LABEL[method].split(' ')[0]}, {CONDITION_LABEL[condition].replace(chr(10), ' ').lower()}")
-                if r.pending:
-                    ax.text(0.15, y, "pending", va="center", fontsize=FONT_SIZE - 2, color=MUTED)
-                else:
-                    color = SYSTEM_COLOR[method]
-                    ax.barh(y, r.setup_h, 0.62, color=SURFACE, edgecolor=color, hatch="////", linewidth=0.6)
-                    ax.barh(y, r.total_h - r.setup_h, 0.62, left=r.setup_h, color=color, linewidth=0)
+                thinking = "thinking" if condition[0] == "on" else "no thinking"
+                labels.append(f"{SYSTEM_LABEL[method].split(' ')[0]}, {thinking}, {condition[1]}")
+                if not r.pending:
+                    style_ = bar_style(method, condition[1])
+                    ax.barh(y, r.setup_h, 0.62, color=SURFACE, edgecolor=SYSTEM_COLOR[method],
+                            hatch="////", linewidth=0.6)
+                    ax.barh(y, r.total_h - r.setup_h, 0.62, left=r.setup_h, **style_)
                     ax.text(r.total_h, y, f" {r.total_h:.1f} h", va="center", fontsize=FONT_SIZE - 2, color=INK_2)
                 y += 1
         ax.set_yticks(range(len(labels)), labels)
@@ -390,35 +428,32 @@ def figure_time(rows: list[Row], out_dir: Path) -> None:
         ax.grid(False, axis="y")
         ax.set_title(title, loc="left")
         ax.tick_params(axis="y", length=0)
-    setup = Patch(facecolor=SURFACE, edgecolor=INK_2, hatch="////", linewidth=0.6, label="setup before first call")
-    header(fig, "Join time", [setup])
-    fig.tight_layout(rect=(0, 0, 1, 0.87))
+    setup = Patch(facecolor=SURFACE, edgecolor=INK, hatch="////", linewidth=0.6, label="Setup before first call")
+    header(fig, "Join time", bar_handles() + [setup], ncol=5)
+    fig.tight_layout(rect=(0, 0, 1, 0.86))
     save(fig, out_dir, "time")
 
 
 def figure_loops(rows: list[Row], out_dir: Path) -> None:
-    conditions = [("subset", ("on", "greedy")), ("subset", ("on", "sampled")), ("full", ("on", "sampled"))]
-    labels = {("subset", ("on", "greedy")): "Subset\ngreedy", ("subset", ("on", "sampled")): "Subset\nsampled",
-              ("full", ("on", "sampled")): "Full sample\nsampled"}
-    fig, ax = plt.subplots(figsize=(SINGLE_COLUMN_IN, 1.9))
-    width, gap = 0.36, 0.04
-    for c_index, (scope, condition) in enumerate(conditions):
-        for s_index, method in enumerate(("lotus", "abacus")):
-            x = c_index + (s_index - 0.5) * (width + gap)
+    groups = [("subset", ("on", "greedy"), "Subset\ngreedy"), ("subset", ("on", "sampled"), "Subset\nsampled"),
+              ("full", ("on", "sampled"), "Full sample\nsampled")]
+    fig, ax = plt.subplots(figsize=(SINGLE_COLUMN_IN, 2.5))
+    width, gap = 0.36, 0.05
+    for group, (scope, condition, _) in enumerate(groups):
+        for method in ("lotus", "abacus"):
             r = own_run(rows, scope, method, condition)
             if r is None or r.pending:
-                ax.text(x, 0, "pending", rotation=90, ha="center", va="bottom", fontsize=FONT_SIZE - 2, color=MUTED)
                 continue
             share = 100 * r.statuses.get("truncated", 0) / max(1, sum(r.statuses.values()))
-            ax.bar(x, share, width, color=SYSTEM_COLOR[method], linewidth=0)
+            x = slot_x(group, method, width, gap)
+            ax.bar(x, share, width, **bar_style(method, condition[1]))
             ax.text(x, share, f"{share:.1f}%", ha="center", va="bottom", fontsize=FONT_SIZE - 2, color=INK_2)
-    ax.set_xticks(range(len(conditions)), [labels[c] for c in conditions])
+    ax.set_xticks(range(len(groups)), [g[2] for g in groups])
     ax.set_ylim(0, 5)
     ax.set_ylabel("Calls (%)")
     ax.tick_params(axis="x", length=0)
-    ax.set_title("Thinking calls that hit the token cap", loc="left")
-    system_legend(ax)
-    ax.legend_.set_bbox_to_anchor((0, 0.98))
+    header(fig, "Thinking calls that hit the token cap", bar_handles(), ncol=2, legend_y=0.92)
+    fig.tight_layout(rect=(0, 0, 1, 0.80))
     save(fig, out_dir, "loops")
 
 
@@ -427,26 +462,24 @@ def figure_cache(rows: list[Row], out_dir: Path) -> None:
              ("subset", ("on", "greedy")), ("subset", ("on", "sampled"))]
     labels = ["Full\nno thinking\ngreedy", "Full\nno thinking\nsampled", "Full\nthinking\nsampled",
               "Subset\nthinking\ngreedy", "Subset\nthinking\nsampled"]
-    fig, axes = plt.subplots(1, 2, figsize=(DOUBLE_COLUMN_IN, 2.6))
-    width, gap = 0.36, 0.04
+    fig, axes = plt.subplots(1, 2, figsize=(DOUBLE_COLUMN_IN, 2.7))
+    width, gap = 0.36, 0.05
     for ax, (title, value, ylabel) in zip(axes, [
         ("Prefix-cache hit rate", lambda r: r.prefix_hit_pct, "Mean logged hit rate (%)"),
         ("Throughput", lambda r: r.calls_per_s, "Calls per second")]):
-        for c_index, (scope, condition) in enumerate(order):
-            for s_index, method in enumerate(("lotus", "abacus")):
-                x = c_index + (s_index - 0.5) * (width + gap)
+        for group, (scope, condition) in enumerate(order):
+            for method in ("lotus", "abacus"):
                 r = own_run(rows, scope, method, condition)
                 if r is None or r.pending or value(r) != value(r):
-                    ax.text(x, 0, "pending", rotation=90, ha="center", va="bottom", fontsize=FONT_SIZE - 2, color=MUTED)
                     continue
-                ax.bar(x, value(r), width, color=SYSTEM_COLOR[method], linewidth=0)
+                ax.bar(slot_x(group, method, width, gap), value(r), width, **bar_style(method, condition[1]))
         ax.set_xticks(range(len(order)), labels)
         ax.tick_params(axis="x", length=0)
         ax.set_ylabel(ylabel)
         ax.set_ylim(0, 100) if "hit" in title else ax.set_ylim(bottom=0)
         ax.set_title(title, loc="left")
-    header(fig, "Prompt reuse and throughput")
-    fig.tight_layout(rect=(0, 0, 1, 0.87))
+    header(fig, "Prompt reuse and throughput", bar_handles())
+    fig.tight_layout(rect=(0, 0, 1, 0.86))
     save(fig, out_dir, "cache_throughput")
 
 
@@ -464,7 +497,7 @@ def results_table(rows: list[Row], scope: str) -> list[dict]:
                 continue
             base = {"System": SYSTEM_LABEL[method], "Thinking": condition[0], "Decoding": condition[1]}
             if r.pending:
-                out.append({**base, "Precision": "pending"})
+                out.append(base)  # not finished: left blank
                 continue
             out.append({**base,
                         "Precision": fmt(r.precision, ".3f"), "Recall": fmt(r.recall, ".3f"), "F1": fmt(r.f1, ".3f"),
