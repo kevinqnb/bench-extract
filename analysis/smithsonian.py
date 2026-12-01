@@ -80,6 +80,27 @@ CONDITION_LABEL = {
 # fill = decoding (filled greedy, hollow sampled)
 THINKING_MARKER = {"off": "o", "on": "^"}
 
+# The 50/50 random model: every pair independently called a match with
+# probability RANDOM_P, ignoring its image and record. Its expected
+# precision is the share of pairs that are gold, whatever RANDOM_P is; its
+# expected recall is RANDOM_P (derivation on the figures page)
+RANDOM_P = 0.5
+RANDOM_LABEL = "50/50 random model"
+BASELINE_STYLE = dict(color=INK_2, linestyle=(0, (4, 2)), linewidth=0.9)
+
+
+def random_baseline(n_pairs: int, n_gold: int, p: float = RANDOM_P) -> dict:
+    """Expected precision, recall, F1 and number of predicted pairs of the
+    random model. F1 is the plug-in value 2*P*R/(P+R) of the expectations;
+    simulated E[F1] agrees to three decimals on both samples"""
+    precision = n_gold / n_pairs
+    return {"precision": precision, "recall": p, "f1": 2 * precision * p / (precision + p),
+            "n_predicted": n_pairs * p}
+
+
+def baseline_handle() -> Line2D:
+    return Line2D([], [], label=f"{RANDOM_LABEL} (expected)", **BASELINE_STYLE)
+
 
 @dataclass(frozen=True)
 class RunSpec:
@@ -368,15 +389,18 @@ def figure_quality(rows: list[Row], scope: str, out_dir: Path) -> None:
     conditions = [c for c in CONDITIONS
                   if any(pick(rows, scope, m, c) is not None for m in ("lotus", "abacus"))
                   and (scope == "full" or in_subset_figures(c))]
+    baseline = random_baseline(len(images) * len(records), len(gold))
     fig, axes = plt.subplots(1, 3, figsize=(DOUBLE_COLUMN_IN, 2.6), sharey=True)
-    for ax, (name, value) in zip(axes, [("Precision", lambda r: r.precision),
-                                        ("Recall", lambda r: r.recall), ("F1", lambda r: r.f1)]):
+    for ax, (name, key, value) in zip(axes, [("Precision", "precision", lambda r: r.precision),
+                                             ("Recall", "recall", lambda r: r.recall),
+                                             ("F1", "f1", lambda r: r.f1)]):
         grouped_bars(ax, rows, scope, value, conditions, "Score" if ax is axes[0] else "", ylim=1.0,
                      label_values=(name == "F1"))
+        ax.axhline(baseline[key], zorder=4, **BASELINE_STYLE)
         ax.set_title(name, loc="left")
     what = "full sample" if scope == "full" else "subset"
     header(fig, f"Join quality, {what} ({len(images) * len(records):,} pairs, {len(gold)} correct)",
-           system_handles(), legend_y=0.86, note_y=0.915)
+           system_handles() + [baseline_handle()], legend_y=0.86, note_y=0.915)
     fig.tight_layout(rect=(0, 0, 1, 0.845))
     save(fig, out_dir, f"quality_{scope}")
 
@@ -386,8 +410,15 @@ def figure_precision_recall(rows: list[Row], scope: str, out_dir: Path) -> None:
     differ only in decoding, so they land in different panels: every point
     stays at its exact value and has the same size (size encodes nothing)"""
     decodings = [("greedy", "Greedy (temperature 0)"), ("sampled", "Model defaults")]
+    images, records, gold = sample_pairs(FULL_SAMPLE if scope == "full" else SUBSET_SAMPLE)
+    baseline = random_baseline(len(images) * len(records), len(gold))
     fig, axes = plt.subplots(1, 2, figsize=(DOUBLE_COLUMN_IN, 3.0), sharex=True, sharey=True)
     for ax, (decoding, title) in zip(axes, decodings):
+        # any random guesser has this expected precision, whatever its
+        # match probability; the 50/50 model is the point at recall 0.5
+        ax.axhline(baseline["precision"], zorder=2, **BASELINE_STYLE)
+        ax.scatter(baseline["recall"], baseline["precision"], s=30, marker="x", color=INK_2,
+                   linewidth=1.0, zorder=3)
         for condition in CONDITIONS:
             if condition[1] != decoding or (scope == "subset" and not in_subset_figures(condition)):
                 continue
@@ -414,8 +445,10 @@ def figure_precision_recall(rows: list[Row], scope: str, out_dir: Path) -> None:
                     for m in ("lotus", "abacus")]),
         ("Thinking", [Line2D([], [], marker="o", label="Off", **outline),
                       Line2D([], [], marker="^", label="On", **outline)]),
+        ("Baseline", [Line2D([], [], marker="x", markersize=5, markeredgecolor=INK_2, markeredgewidth=1.0,
+                             label=f"{RANDOM_LABEL} (dashed: any random guesser)", **BASELINE_STYLE)]),
     ]
-    for x, (title, handles) in zip((0.01, 0.30), groups):
+    for x, (title, handles) in zip((0.01, 0.30, 0.50), groups):
         legend = fig.legend(handles=handles, title=title, loc="upper left", bbox_to_anchor=(x, 0.92),
                             alignment="left", ncol=2, handlelength=1.4, borderaxespad=0, columnspacing=1.2)
         legend.get_title().set_fontsize(FONT_SIZE - 1)
@@ -537,6 +570,11 @@ def results_table(rows: list[Row], scope: str) -> list[dict]:
                         "Calls/s": fmt(r.calls_per_s, ".2f") if r.timed else "–",
                         "Prompt tok (M)": fmt(r.prompt_mtok, ".1f") if r.timed else "–",
                         "Output tok (M)": fmt(r.completion_mtok, ".2f") if r.timed else "–"})
+    images, records, gold = sample_pairs(FULL_SAMPLE if scope == "full" else SUBSET_SAMPLE)
+    baseline = random_baseline(len(images) * len(records), len(gold))
+    out.append({"System": f"{RANDOM_LABEL} (expected)", "Thinking": "–", "Decoding": "–",
+                "Precision": fmt(baseline["precision"], ".3f"), "Recall": fmt(baseline["recall"], ".3f"),
+                "F1": fmt(baseline["f1"], ".3f"), "Predicted": f"{baseline['n_predicted']:,.0f}"})
     return out
 
 
